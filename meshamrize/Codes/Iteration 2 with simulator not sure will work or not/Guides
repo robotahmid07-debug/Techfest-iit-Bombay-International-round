@@ -1,0 +1,36 @@
+Short answer: in simulation the logic is very reliable, but on real hardware expect it to be rough out of the box and to need a few hours of tuning before it performs like the simulation.
+
+What the simulator supports
+The rulebook-style arena finishes both runs with the LED lit only inside the END box. The dry run takes about 45 s and the actual run about 24 s, within 1% of the true shortest path.
+60 random arenas with loops and dead ends all completed, with no false LED. It tolerated sensor noise up to about 2% of full scale and a sensor-to-axle distance of 60 or 100 mm.
+The simulator's dry-run time is roughly 4× faster than the 180 s limit, so there is timing headroom.
+Why real runs will be worse at first
+
+The simulated robot has linear motors, white noise, a flat arena, perfect line edges, no wheel slip and no battery sag. Your robot has none of those. Rough expectations:
+
+First power-on: calibration and line following should mostly work. Turns and junctions will probably misbehave until NODE_CREEP is tuned. This was the first thing the simulator broke on: the bot pivoted 40 mm short of the junction centre and a left turn became a U-turn.
+After tuning on a taped mock of the arena: I'd expect most dry runs to complete and the actual run to follow the planned path. I can't give you an honest percentage without hardware. The most likely remaining failures are an occasional missed or double-counted junction, which falls back to the raw route (still completes, but not shortest).
+Competition day: different lighting, a different floor and a different battery level can shift things. Re-run the one-minute calibration on the actual arena each time.
+Rough scoring if it works as simulated
+
+These are my estimates, not tested values:
+
+Dry-run completion: 30 points.
+LED: 5 points.
+Dry-run time bonus: about 135 points if the dry run takes 45 s.
+Actual-run time bonus: about 125 points at 24 s.
+Shortest path: 30 points.
+Checkpoints: 25 each for up to 4 (up to 100 in total). I did not measure checkpoint coverage in the simulator. Exploration probably crosses most of them, but treat that as unverified.
+
+On real hardware, plan for lower speeds and a few lost points.
+
+Biggest risks, in order
+NODE_CREEP: if the axle isn't centred on the junction, turns fail. Tune it with the TEST LED/CREEP menu item.
+DEADBAND: a wrong value makes the junction distance estimate drift, which breaks loop recognition (the fallback still finishes).
+PID: your KP 5 and KD 100 worked in my simulation but your motors will differ, so expect to adjust them.
+Spacing between junctions: the real arena has segments as short as about 10 cm. My random arenas used 13 cm or more, so test near-adjacent junctions on your mock.
+Memory: peak stack is about 1.9 KB of 2 KB, which I couldn't measure on hardware. If it resets or glitches, lower MAX_NODES to 24.
+How to raise your odds
+Tape the rulebook arena from the PDF, and run dry and actual runs 10 or more times before the event.
+Leave explore off on the sample arena. It adds about 76 s to the dry run for under 2 s saved.
+Keep the 3 restarts for real emergencies, because a dry-run restart loses the route from START.
