@@ -34,3 +34,59 @@ How to raise your odds
 Tape the rulebook arena from the PDF, and run dry and actual runs 10 or more times before the event.
 Leave explore off on the sample arena. It adds about 76 s to the dry run for under 2 s saved.
 Keep the 3 restarts for real emergencies, because a dry-run restart loses the route from START.
+Tune in this order, because each stage depends on the one before it. Everything except the last section is in Menu → SETTINGS (UP/DOWN change the value, SELECT goes to the next one, hold SELECT to save).
+
+0. Before any settings
+Calibration: do the one-minute calibration on the actual track. A 30 mm line should light 3–4 sensors, and all 14 sensors should be "good".
+Line colour: it is detected automatically. Both white-on-black and black-on-white work.
+Sensor View: use it to check which sensors see the line.
+1. Line following (tune on straight lines and curves)
+Parameter (default)	Symptom → change
+KP ×0.1 (50 = 5.0)	Wobbles → lower. Leaves the line on bends → raise.
+KD (100)	Still oscillates → raise. Motors jitter or buzz → lower.
+DRY speed (110)	Start slow, raise once it is stable.
+MAX reverse (80)	Fails sharp bends → raise. Spins out → lower.
+ACCEL/cyc (2)	Wheels slip when speeding up → lower.
+2. Distance model (it affects loop recognition)
+Parameter (default)	How to set it
+DEADBAND (25)	The lowest PWM at which both wheels actually move. Raise the PWM slowly on the bench and note it.
+CREEP pwm (70)	Slow and smooth, about 30 above the deadband.
+3. Junction handling (the most important stage)
+Parameter (default)	How to set it
+NODE creep ms (400)	Run Menu → TEST LED/CREEP and measure the distance travelled. Aim for the distance from the middle sensor row to the axle, plus 15 mm, minus 1.3 × the sensor pitch. Too short: turns overshoot into the wrong line or become U-turns. Too long: the bot turns after passing the junction.
+END conf ms (150)	Must be less than NODE creep. It must also be longer than the time to cross a 30 mm bar at creep speed. A false END at a crossing → raise. A late LED at the box → lower.
+COOLDOWN (80)	Double-counts a junction → raise. Misses a junction right after a turn → lower.
+WIDE x10 (15 = 1.5× line width)	Misses junctions → lower. False triggers when the line wobbles → raise.
+4. Turns
+Parameter (default)	Symptom → change
+TURN pwm (110)	"TURN FAIL" → raise. Overshoots the line → lower.
+UTURN pwm (140)	Same as above, for dead-end and junction U-turns.
+PIVOT brk ms (14)	Overshoots after the pivot → raise.
+UTURN 0=L 1=R (1)	Pick the side with more room.
+5. Speed and boost
+Parameter (default)	Meaning
+ACT speed (140)	Normal actual-run speed.
+APPROACH (80)	Speed when edge sensors see a junction coming. Too fast → overshoots junctions.
+BOOST spd (190)	Straight-line speed. Toggle on with UP in the home menu.
+BOOST err (15) / BOOST arm (120 ms)	How clean the tracking must be before boosting.
+BOOST dry (0)	Boost during the dry run. Keep it 0.
+6. Planner and graph
+Parameter (default)	Meaning
+PLANNER (1)	1 = graph and Dijkstra. 0 = the older, simpler left-hand rule. Use 0 if the graph misbehaves.
+MERGE base (6) / MERGE pct (6)	Loop-closure tolerance. Duplicate junctions or loops re-explored → raise. Graph inconsistent or wrong merges → lower.
+TURN cost (40) / BOOST cost% (65)	Make the planner avoid turns, and prefer straights when boost is on.
+PRIO 0=L 1=R (0)	Prefer left or right at unexplored junctions.
+EXPLORE 0/1 (0), EXPLORE sec (100)	Post-END exploration and its time limit. Leave it off on the rulebook-style arena.
+RUN display (0)	Update the OLED while driving. Costs about 3 ms of loop jitter.
+Not in the menu (edit in the code)
+SENSOR_POS[]: the sensor positions. Measure your real pitch.
+ADC_PRESCALER_BITS (0x05): switch to 0x07 if the readings are noisy.
+MUX_SETTLE_US (12): raise it if neighbouring sensors bleed into each other.
+MAX_NODES (28): lower to 24 if the Nano resets or the display glitches, because stack headroom is tight.
+Quick order of work
+Calibrate, then check Sensor View.
+Tune KP, KD and the dry speed on curves.
+Set DEADBAND and CREEP pwm.
+Tune NODE creep (the biggest one), then END conf, COOLDOWN and WIDE.
+Tune the turn settings.
+Run full dry and actual runs on a taped copy of the arena at least 10 times, then raise speeds and try boost.
