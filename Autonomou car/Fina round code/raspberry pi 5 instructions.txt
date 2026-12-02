@@ -1,0 +1,165 @@
+===============================================================================
+ RASPBERRY PI 5 — UAMC CAR SETUP & CODE SAVE/LOAD INSTRUCTIONS
+===============================================================================
+This file explains, step by step:
+  (A) how to get the code onto the Raspberry Pi 5,
+  (B) a SAVE/LOAD helper that writes and loads the Python code to an
+      AUTO-SELECTED path (no manual path typing), and
+  (C) how to run the three startup modes.
+
+Everything here assumes the default Raspberry Pi OS user "pi". If your user is
+different, the scripts below detect it automatically ($HOME is used), so you do
+not have to edit paths by hand.
+
+-------------------------------------------------------------------------------
+ A. GET THE CODE ONTO THE PI
+-------------------------------------------------------------------------------
+Open a terminal on the Pi (or over Raspberry Pi Connect / SSH) and run:
+
+    cd ~
+    git clone https://github.com/robotahmid07-debug/Techfest-iit-Bombay-International-round.git
+    cd "Techfest-iit-Bombay-International-round/Autonomou car/Fina round code"
+
+Install the Python dependencies once:
+
+    sudo apt update
+    sudo apt install -y python3-opencv python3-serial python3-yaml
+    #  (or:  pip3 install -r pi/requirements.txt  )
+
+-------------------------------------------------------------------------------
+ B. AUTO-PATH SAVE / LOAD HELPER  (save_load.py)
+-------------------------------------------------------------------------------
+WHAT IT DOES
+  You asked for a script that saves and loads the .py code to an auto-selected
+  path. Create a file called  save_load.py  (contents below) in the same folder
+  as main.py. It:
+    - AUTO-SELECTS a target folder on the Pi:
+        1) $UAMC_HOME if you set it, else
+        2) ~/uamc_car   (created automatically)
+    - SAVE:  copies all pi/*.py + config.yaml into that folder, timestamped,
+             and also keeps a "latest" copy you can run directly.
+    - LOAD:  finds the newest saved snapshot in that folder and restores it
+             (prints the exact path it chose — no manual path needed).
+
+HOW TO USE
+    python3 save_load.py save      # save current code to the auto path
+    python3 save_load.py load      # load newest snapshot back into ./pi
+    python3 save_load.py where     # just print the auto-selected path
+
+-------------------------------------------------------------------------------
+ save_load.py  — COPY EVERYTHING BELOW THIS LINE INTO  save_load.py
+-------------------------------------------------------------------------------
+#!/usr/bin/env python3
+"""Auto-path SAVE/LOAD for the UAMC Pi code.
+
+Auto-selected base path:
+  1. $UAMC_HOME  (if set)
+  2. ~/uamc_car  (default, created if missing)
+
+Commands:
+  save   -> snapshot pi/*.py + config.yaml into <base>/snapshots/<timestamp>/
+            and refresh <base>/latest/
+  load   -> copy the newest snapshot's files back into ./pi/
+  where  -> print the auto-selected base path
+"""
+import os, sys, shutil, glob, time
+from pathlib import Path
+
+def base_path() -> Path:
+    env = os.environ.get("UAMC_HOME")
+    base = Path(env).expanduser() if env else (Path.home() / "uamc_car")
+    (base / "snapshots").mkdir(parents=True, exist_ok=True)
+    (base / "latest").mkdir(parents=True, exist_ok=True)
+    return base
+
+def source_dir() -> Path:
+    # pi/ next to this script, or current dir if we're already inside pi/
+    here = Path(__file__).resolve().parent
+    if (here / "pi").is_dir():
+        return here / "pi"
+    return here
+
+def files_to_copy(src: Path):
+    pats = ["*.py", "config.yaml", "requirements.txt"]
+    out = []
+    for p in pats:
+        out += [Path(f) for f in glob.glob(str(src / p))]
+    return [f for f in out if f.name != Path(__file__).name]
+
+def do_save():
+    base = base_path(); src = source_dir()
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    snap = base / "snapshots" / stamp
+    snap.mkdir(parents=True, exist_ok=True)
+    n = 0
+    for f in files_to_copy(src):
+        shutil.copy2(f, snap / f.name)
+        shutil.copy2(f, base / "latest" / f.name)
+        n += 1
+    print(f"[save] {n} files -> {snap}")
+    print(f"[save] latest copy -> {base/'latest'}")
+
+def do_load():
+    base = base_path()
+    snaps = sorted((base / "snapshots").glob("*"))
+    chosen = snaps[-1] if snaps else (base / "latest")
+    dst = source_dir()
+    dst.mkdir(parents=True, exist_ok=True)
+    n = 0
+    for f in chosen.glob("*"):
+        shutil.copy2(f, dst / f.name); n += 1
+    print(f"[load] restored {n} files")
+    print(f"[load] from -> {chosen}")
+    print(f"[load] into -> {dst}")
+
+def main():
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "where"
+    if cmd == "save": do_save()
+    elif cmd == "load": do_load()
+    elif cmd == "where": print(base_path())
+    else:
+        print("usage: python3 save_load.py {save|load|where}"); sys.exit(1)
+
+if __name__ == "__main__":
+    main()
+-------------------------------------------------------------------------------
+ END OF save_load.py
+-------------------------------------------------------------------------------
+
+-------------------------------------------------------------------------------
+ C. THE THREE STARTUP MODES
+-------------------------------------------------------------------------------
+MODE 1 — Pi Connect desktop icon:
+    cp scripts/autonomy_start.desktop ~/Desktop/
+    chmod +x ~/Desktop/autonomy_start.desktop scripts/launch_ui.sh
+    # EDIT the Exec/Icon paths inside the .desktop file to your clone location.
+    # Connect via Raspberry Pi Connect, screen share, double-click "UAMC Autonomy".
+
+MODE 2 — auto-start on power-on:
+    sudo cp scripts/autonomy.service /etc/systemd/system/
+    sudo systemctl daemon-reload
+    sudo systemctl enable --now autonomy.service
+    sudo systemctl status autonomy.service     # check it is running
+    sudo systemctl stop  autonomy.service       # pause for bench testing
+    journalctl -u autonomy.service -f           # live logs
+
+MODE 3 — serial command:
+    # local FIFO:
+    echo START > /tmp/uamc_cmd
+    echo PARK  > /tmp/uamc_cmd
+    echo STOP  > /tmp/uamc_cmd
+    # external serial host:
+    python3 pi/main.py --cmd-serial /dev/ttyACM1
+    #   then send newline-terminated:  START / STOP / MODE:PARK / STATUS
+
+-------------------------------------------------------------------------------
+ D. QUICK CHECKS
+-------------------------------------------------------------------------------
+  ls /dev/ttyUSB* /dev/ttyACM*     # find the Arduino; set it in pi/config.yaml -> serial.port
+  ls /dev/video*                   # find the camera; set camera.index in config.yaml
+  python3 save_load.py where       # confirm the auto-selected save path
+  python3 pi/main.py               # starts, waits for START (type START + Enter)
+
+NOTE: run  save_load.py save  after every tuning session so you always have a
+restorable copy, and  save_load.py load  to recover the last good code.
+===============================================================================
