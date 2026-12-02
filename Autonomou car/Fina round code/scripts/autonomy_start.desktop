@@ -1,0 +1,12 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=UAMC Autonomy
+Comment=Start the autonomous car stack (vision + navigator + serial)
+# Opens a terminal so you see live status/logs over Raspberry Pi Connect.
+# EDIT the path below to match where you cloned the repo.
+Exec=lxterminal -t "UAMC Autonomy" -e /home/pi/uamc_car/scripts/launch_ui.sh
+Icon=/home/pi/uamc_car/scripts/car_icon.png
+Terminal=false
+Categories=Utility;
+StartupNotify=true

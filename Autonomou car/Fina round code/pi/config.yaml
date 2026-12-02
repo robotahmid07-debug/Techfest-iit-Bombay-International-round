@@ -1,0 +1,210 @@
+# =============================================================================
+# UAMC Autonomous Car - Pi 5 configuration
+# -----------------------------------------------------------------------------
+# These defaults are tuned to the published UAMC track spec:
+#   lane width ~35 cm, highway lane ~37 cm, WHITE markings 2 cm wide,
+#   dashed 4.5cm on / 4.5cm off, traffic lights red/yellow/green (4.5 cm lights),
+#   chessboard calibration pattern 56 cm before the start line.
+# Almost everything should work out-of-the-box. The handful of items most likely
+# to need a touch on the day are tagged  # TUNE .
+# All distances in cm unless noted. Angles in degrees. Image coords in pixels.
+# =============================================================================
+
+serial:
+  port: "/dev/ttyUSB0"      # TUNE: often /dev/ttyACM0 for a Nano over USB
+  baud: 115200
+  heartbeat_hz: 20          # must be well under the Nano 500 ms watchdog
+  read_timeout_s: 0.05
+
+camera:
+  index: 0                  # Logitech USB cam; TUNE if multiple /dev/video*
+  width: 640
+  height: 480
+  fps: 30
+  # Horizontal flip/rotation if the camera is mounted upside down.
+  flip_horizontal: false
+  rotate_180: false
+  # Region of interest for lane work: bottom part of the frame = road ahead.
+  # Fractions of frame height/width (0=top/left, 1=bottom/right).
+  roi_top: 0.55             # TUNE with the overlay tool
+  roi_bottom: 1.00
+  roi_left: 0.00
+  roi_right: 1.00
+  # Perspective warp (bird's-eye). Source trapezoid as fractions of the ROI.
+  # Narrow at top (far), wide at bottom (near) to undo perspective.
+  warp_top_left:  0.30
+  warp_top_right: 0.70
+  warp_bot_left:  0.02
+  warp_bot_right: 0.98
+  warp_out_w: 320           # bird's-eye output size (keep small for speed)
+  warp_out_h: 240
+
+lane:
+  # White line extraction. Track markings are white on a darker surface.
+  # Primary: adaptive/Otsu on grayscale. Secondary: HSV white gate for glare.
+  white_v_min: 170          # TUNE: min brightness (V) counted as "white-ish"
+  white_s_max: 60           # low saturation = white, not colored
+  use_adaptive_threshold: true
+  adaptive_block: 25
+  adaptive_C: -8
+  # Sliding-window / histogram lane search
+  n_windows: 9
+  window_margin_px: 40
+  min_pixels_recenter: 40
+  # Expected lane width in bird's-eye pixels (derived from 35 cm after warp).
+  # The estimator uses this to synthesize a missing line from the one it sees.
+  lane_width_px: 150        # TUNE once after calibrating warp
+  lane_width_tolerance: 0.45   # allow 0.55x .. 1.45x for varying widths/highway
+  # Gap bridging: if a line vanishes for up to this many frames, hold heading.
+  max_gap_frames: 12
+  # Centerline smoothing (EMA). Higher = smoother but laggier.
+  center_ema: 0.35
+  # Lookahead row for the cross-track error (fraction up the bird's-eye image).
+  lookahead_frac: 0.45
+
+steering:
+  # Controller: Stanley-style blend of heading error + cross-track error,
+  # then rate-limited before it reaches the servo.
+  type: "stanley"           # "stanley" or "pd"
+  max_deg: 30               # must match/stay under the Nano MAX_STEER_DEG
+  # Stanley gains
+  k_cross: 1.1              # cross-track gain
+  k_heading: 0.9           # heading gain
+  k_soft: 0.6              # softening term (cm/s equivalent); avoids div-by-0 slow
+  # PD fallback gains (used only if type: pd)
+  kp: 0.35
+  kd: 0.12
+  # Output rate limit on the Pi side (deg per control tick); the Nano also slews.
+  slew_deg_per_tick: 4
+  deadband_deg: 1           # ignore tiny corrections to kill micro-jitter
+
+speed:
+  # Drive values are Nano PWM units (-255..255). Positive = forward.
+  cruise: 110               # TUNE: baseline straight-line speed
+  slow: 70                  # corners, crossings, signs, ramps-down
+  crawl: 50                 # parking, roundabout circulate, fine align
+  stop: 0
+  # Curvature-based slowdown: faster on straights, slower in sharp turns.
+  curve_slow_gain: 0.9      # higher = brakes harder for curvature
+  min_moving: 45            # below this the car likely stalls; snap up to it
+  accel_limit: 18           # Pi-side ramp (Nano also ramps)
+
+speed_zones:
+  # Speed-zone signs set a temporary cap until cleared.
+  zone_cap_slow: 70
+  zone_hold_s: 4.0          # how long a detected zone cap stays active
+
+ultrasonic:
+  # Distances in cm. Mirrors the Nano but the Pi uses them for planning.
+  front_stop: 25            # start braking / avoidance decision
+  front_estop: 15           # matches Nano hard stop
+  side_clear: 18            # a side closer than this = blocked on that side
+  side_follow: 30           # desired gap when edge-following with no line
+  overtake_side_clear: 25   # min side gap to commit to an overtake (Finals)
+
+traffic_light:
+  # HSV gates. Lights are emissive so require high V. Debounced over frames.
+  enable: true
+  roi_top: 0.05             # lights are high in the frame
+  roi_bottom: 0.55
+  red_h1: [0, 10]
+  red_h2: [160, 179]
+  green_h: [40, 90]
+  yellow_h: [18, 35]
+  s_min: 90
+  v_min: 120
+  min_blob_px: 60           # ignore tiny specks
+  debounce_frames: 4        # consecutive agreeing frames to accept a state
+
+sign:
+  # Lightweight color+shape sign cues (stop=red octagon, etc.).
+  enable: true
+  roi_top: 0.10
+  roi_bottom: 0.70
+  roi_side: "right"         # signs usually on the right; "both" to scan all
+  stop_red_s_min: 110
+  stop_red_v_min: 70
+  min_area_px: 500          # TUNE with distance; smaller = detect further away
+  debounce_frames: 3
+  # Template/aspect checks keep it cheap; no heavy ML needed for these shapes.
+
+crosswalk:
+  # Zebra = several bright horizontal stripes across the lane.
+  enable: true
+  roi_top: 0.60
+  roi_bottom: 1.00
+  min_stripes: 3
+  stripe_v_min: 160
+  debounce_frames: 3
+  stop_hold_s: 3.0          # dwell at a crossing before proceeding
+
+stop_sign:
+  stop_hold_s: 3.0          # full stop dwell at a stop sign
+  proceed_cooldown_s: 2.0   # don't re-trigger on the same sign
+
+ramp:
+  # Detected via IMU pitch if present, else via a vision/standstill heuristic.
+  use_imu: false            # set true if an MPU6050 is wired to the Pi/Nano
+  pitch_up_deg: 6           # above this = climbing
+  pitch_down_deg: -6        # below this = descending
+  climb_speed: 130          # push harder uphill
+  descend_speed: 70         # ease off downhill
+  straighten_bias: 0.6      # reduce steering authority on the ramp
+
+roundabout:
+  # Detected by sign + the curved/annular lane geometry.
+  enter_speed: 60
+  circulate_speed: 65
+  # Yield: wait until left sector (traffic comes from the left in RHD-style)
+  # is clear beyond this distance before entering.
+  yield_side_clear: 35
+  yield_max_wait_s: 6.0
+  # Timed circulate fallback if lane cues are weak inside the ring.
+  circulate_min_s: 1.5
+  exit_turn_bias: 10        # extra steering toward the exit lane
+
+obstacle:
+  # Static + dynamic handling using 3 ultrasonic sectors + vision blob.
+  enable_avoidance: true
+  brake_distance: 30        # begin slowing
+  avoid_distance: 22        # begin steering around
+  clear_distance: 35        # considered clear again
+  dynamic_wait_s: 2.0       # for a moving obstacle, pause & re-check first
+  nudge_deg: 14             # steering offset used to skirt a static obstacle
+  commit_overtake: false    # TUNE: enable only for Finals overtake segment
+
+parking:
+  # Parallel/perpendicular bay found by a gap in the side ultrasonic profile.
+  enable: true
+  type: "parallel"          # "parallel" or "perpendicular"
+  search_speed: 55
+  bay_min_length_cm: 30     # a gap this long on the side = candidate bay
+  side_wall_near: 15        # too close to the near boundary line
+  # Simple timed maneuver primitives (seconds); robust and repeatable.
+  p1_reverse_s: 1.2         # back in, wheels turned
+  p1_steer_deg: 26
+  p2_counter_s: 1.0         # straighten with opposite lock
+  p2_steer_deg: -22
+  p3_center_s: 0.6          # final nudge to center in the bay
+  park_speed: 55
+
+state_machine:
+  loop_hz: 30               # main perception+decision rate
+  # How long (s) a trigger must be gone before returning to LANE_FOLLOW.
+  recover_hold_s: 0.4
+  # If lane is lost AND no line for this long, fall back to ultrasonic centering.
+  lane_lost_fallback_s: 0.6
+  log_telemetry: true
+
+logging:
+  dir: "logs"
+  save_overlay_frames: false  # TUNE: true during dry-runs to debug vision
+  overlay_every_n: 10
+  level: "INFO"
+
+autosave:
+  enabled: true
+  interval_s: 120           # snapshot cadence
+  branch: "autosave/pi-tuning"   # NEVER your manual branch (main)
+  remote: "origin"
+  include_globs: ["pi/config.yaml", "pi/*.py", "logs/*.csv"]

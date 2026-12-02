@@ -1,0 +1,15 @@
+# logs & snapshots
+pi/logs/
+logs/
+uamc_backups/
+*.jpg
+*.mp4
+
+# python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# os
+.DS_Store
