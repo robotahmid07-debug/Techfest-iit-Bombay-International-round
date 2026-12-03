@@ -1,0 +1,18 @@
+In windows power shell paste this 
+  
+$src = "C:\Users\USER\Downloads\uamc_car_v3 (8)\uamc_car"
+
+git clone https://github.com/robotahmid07-debug/Techfest-iit-Bombay-International-round.git "$env:TEMP\techfest_repo"
+$dest = "$env:TEMP\techfest_repo\Autonomou car\Fina round code"
+New-Item -ItemType Directory -Force -Path $dest | Out-Null
+Copy-Item -Path "$src\*" -Destination $dest -Recurse -Force
+Copy-Item -Path "$src\.gitignore" -Destination $dest -Force
+
+cd "$env:TEMP\techfest_repo"
+git add -A
+git commit -m "Add final round code (full tree)"
+git push origin main
+
+
+
+and replace the src path to the updated file path
