@@ -1,7 +1,8 @@
 lok i alreayd cofigured pi conenct fro THe os instalion tie i enabled it and set it up while os instalation in robotahmid07@gmail.com account and KZAMAN wifi
 wit saadat1926 password
 No, you do not need to redo the Raspberry Pi Connect setup if it is already configured and working.
-
+Just conenct fro this link :https://connect.raspberrypi.com/devices
+and msut refresh th page and be on device list tab and keep refresig to access th pi i will automaticlly show wheather active ir not
 Since your Raspberry Pi Connect connection was already set up during OS installation and you can access the Pi from your laptop, that part is already done. Section 3 in the README is simply a reference/setup note for anyone starting from a fresh Pi that hasn't turned on or signed into Raspberry Pi Connect yet.
 
 What You Still Need vs. What You Can Skip
