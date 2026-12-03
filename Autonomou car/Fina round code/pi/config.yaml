@@ -1,10 +1,11 @@
 # =============================================================================
 # UAMC Autonomous Car - Pi 5 configuration
 # -----------------------------------------------------------------------------
-# These defaults are tuned to the published UAMC track spec:
-#   lane width ~35 cm, highway lane ~37 cm, WHITE markings 2 cm wide,
-#   dashed 4.5cm on / 4.5cm off, traffic lights red/yellow/green (4.5 cm lights),
-#   chessboard calibration pattern 56 cm before the start line.
+# These defaults come from the published UAMC track spec (techfest-racetrack-docs):
+#   lane 35 cm INNER edge to inner edge (=> 37 cm line-centre to line-centre), 2 cm lines,
+#   dashed 4.5 on / 4.5 off; highway lane 37 cm inner (=> 41 cm centres), 4 cm lines, 9/9 dashes;
+#   tightest curve: lane-centre radius 66.5 cm; signs 6x6 cm on a pole (~20 cm); lamps 4.5 cm;
+#   bay 76.5 x 35 cm; zebra stripes 35 cm long; 7x6 chessboard of 5 cm squares at the start.
 # Almost everything should work out-of-the-box. The handful of items most likely
 # to need a touch on the day are tagged  # TUNE .
 # All distances in cm unless noted. Angles in degrees. Image coords in pixels.
@@ -38,56 +39,66 @@ camera:
   warp_bot_right: 0.98
   warp_out_w: 320           # bird's-eye output size (keep small for speed)
   warp_out_h: 240
+  hfov_deg: 62              # Logitech C270~60, C920~70
+  bumper_to_image_bottom_m: 0.10   # TUNE: ground distance from the front bumper to the bottom edge of the image
+  lens: null                # optional undistort: {fx: , fy: , cx: , cy: , dist: [k1,k2,p1,p2,k3]}
 
 lane:
-  # White line extraction. Track markings are white on a darker surface.
-  # Primary: adaptive/Otsu on grayscale. Secondary: HSV white gate for glare.
-  white_v_min: 170          # TUNE: min brightness (V) counted as "white-ish"
-  white_s_max: 60           # low saturation = white, not colored
-  use_adaptive_threshold: true
-  adaptive_block: 25
-  adaptive_C: -8
-  # Sliding-window / histogram lane search
+  # Lines are thin bright strips: top-hat (lighting robust) AND a white gate.
+  white_v_min: 170          # TUNE: min brightness (V) counted as white-ish
+  white_s_max: 70           # low saturation = white
+  use_white_gate: true
+  white_over_med: 45        # gate = median road V + this (capped by white_v_min): works in dim rooms
+  tophat_k: 27              # bird's-eye px; must exceed the widest line (highway 4 cm = 17 px)
+  tophat_thr: 28
+  # sliding-window tracker
   n_windows: 9
-  window_margin_px: 40
-  min_pixels_recenter: 40
-  # Expected lane width in bird's-eye pixels (derived from 35 cm after warp).
-  # The estimator uses this to synthesize a missing line from the one it sees.
-  lane_width_px: 150        # TUNE once after calibrating warp
-  lane_width_tolerance: 0.45   # allow 0.55x .. 1.45x for varying widths/highway
-  # Gap bridging: if a line vanishes for up to this many frames, hold heading.
-  max_gap_frames: 12
-  # Centerline smoothing (EMA). Higher = smoother but laggier.
-  center_ema: 0.35
-  # Lookahead row for the cross-track error (fraction up the bird's-eye image).
+  window_margin_px: 38
+  min_pixels_recenter: 30
+  hist_min: 40
+  # lane width: 35 cm in bird's-eye px (self-calibrates, so highway 37 cm just works)
+  lane_width_m: 0.37        # line-centre to line-centre (35 cm inner edges + one 2 cm line)
+  highway_lane_m: 0.41      # highway: 37 cm + one 4 cm line
+  lane_width_px: 159        # = lane_width_m * 428.6 px/m (exact after chessboard calibration)
+  lane_width_tolerance: 0.45
+  cam_center_offset_px: 0   # TUNE if the camera is not on the car centre-line
+  max_gap_frames: 20        # dashed/missing lines: replay path this long
+  center_ema: 0.45
   lookahead_frac: 0.45
+  curv_ref_1pm: 3.0         # curvature (1/m) that maps to curvature=1.0
+  suppress_checker: true    # start-area chessboard must not be tracked as lane lines
+  checker_runs: 5
+  seg_min_frac: 0.12        # use road segmentation only if it found this much road
 
 steering:
-  # Controller: Stanley-style blend of heading error + cross-track error,
-  # then rate-limited before it reaches the servo.
-  type: "stanley"           # "stanley" or "pd"
-  max_deg: 30               # must match/stay under the Nano MAX_STEER_DEG
-  # Stanley gains
-  k_cross: 1.1              # cross-track gain
-  k_heading: 0.9           # heading gain
-  k_soft: 0.6              # softening term (cm/s equivalent); avoids div-by-0 slow
-  # PD fallback gains (used only if type: pd)
-  kp: 0.35
-  kd: 0.12
-  # Output rate limit on the Pi side (deg per control tick); the Nano also slews.
-  slew_deg_per_tick: 4
-  deadband_deg: 1           # ignore tiny corrections to kill micro-jitter
+  # Pure pursuit on the metric centre-line (see navigator.py). + = right.
+  type: "pursuit"
+  max_deg: 30               # must stay <= Nano MAX_STEER_DEG
+  invert: false             # TUNE: true if the servo turns the wrong way
+  wheelbase_m: 0.20         # TUNE: measure axle-to-axle
+  cam_ahead_m: 0.12         # TUNE: rear axle -> ground point at the image bottom (calibration adds its own d0 on top)
+  ld_min_m: 0.22            # look-ahead at standstill
+  ld_max_m: 0.45
+  ld_gain_s: 0.45           # look-ahead grows with speed (m per m/s)
+  gain: 1.0                 # global steering gain (servo deg per rad of wheel angle)
+  slew_deg_per_tick: 4      # rate limit (deg per control tick)
+  deadband_deg: 1
+  # fallback Stanley gains (only if the vision path is unavailable)
+  k_cross: 1.1
+  k_heading: 0.9
+  k_soft: 0.6
 
 speed:
   # Drive values are Nano PWM units (-255..255). Positive = forward.
   cruise: 110               # TUNE: baseline straight-line speed
-  slow: 70                  # corners, crossings, signs, ramps-down
-  crawl: 50                 # parking, roundabout circulate, fine align
+  highway_cruise: 125       # used between highway entry / exit signs
+  slow: 70                  # events, low-confidence lane
+  crawl: 50                 # parking, obstacle pass, final approach
   stop: 0
-  # Curvature-based slowdown: faster on straights, slower in sharp turns.
-  curve_slow_gain: 0.9      # higher = brakes harder for curvature
-  min_moving: 45            # below this the car likely stalls; snap up to it
-  accel_limit: 18           # Pi-side ramp (Nano also ramps)
+  curve_slow_gain: 0.9      # extra slow-down proportional to steering angle
+  min_moving: 45            # below this the car stalls; snap up to it
+  accel_limit: 18           # Pi-side ramp per tick (braking allowed 2x faster)
+  mps_per_pwm: 0.0042       # TUNE: measure 1 m run at PWM 100 -> speed/100 (dead-reckoning)
 
 speed_zones:
   # Speed-zone signs set a temporary cap until cleared.
@@ -103,40 +114,79 @@ ultrasonic:
   overtake_side_clear: 25   # min side gap to commit to an overtake (Finals)
 
 traffic_light:
-  # HSV gates. Lights are emissive so require high V. Debounced over frames.
   enable: true
-  roi_top: 0.05             # lights are high in the frame
-  roi_bottom: 0.55
-  red_h1: [0, 10]
-  red_h2: [160, 179]
-  green_h: [40, 90]
-  yellow_h: [18, 35]
-  s_min: 90
-  v_min: 120
-  min_blob_px: 60           # ignore tiny specks
-  debounce_frames: 4        # consecutive agreeing frames to accept a state
+  roi_top: 0.02
+  roi_bottom: 0.60
+  s_min: 100
+  v_min: 150
+  core_v: 235               # LED centre saturates to white
+  core_s_max: 60
+  min_core_px: 3
+  max_core_px: 40
+  core_ratio: 0.45          # white-hot core diameter / lamp diameter (TUNE with a real lamp)
+  peak_v: 200               # lamp must have a bright emissive core
+  min_side_px: 6
+  min_circ: 0.72            # roundness 4*pi*A/P^2 (circle 1.0, square 0.785)
+  min_fill: 0.62
+  max_fill: 0.90            # square/bar blobs (fill 1.0) are not lamps
+  lamp_diameter_m: 0.045
+  vote_m: 5                 # N-of-M voting (last 5 frames, 3 must agree)
+  vote_k: 3
+  stop_dist_m: 0.45         # TUNE: stop when the lamp is this far (camera to lamp)
+  lost_go_s: 3.0            # after stopping: light not visible this long -> go
+  max_wait_s: 25.0          # never freeze forever
 
 sign:
-  # Lightweight color+shape sign cues (stop=red octagon, etc.).
   enable: true
-  roi_top: 0.10
-  roi_bottom: 0.70
-  roi_side: "right"         # signs usually on the right; "both" to scan all
-  stop_red_s_min: 110
-  stop_red_v_min: 70
-  min_area_px: 500          # TUNE with distance; smaller = detect further away
-  debounce_frames: 3
-  # Template/aspect checks keep it cheap; no heavy ML needed for these shapes.
+  backend: "auto"           # auto | classical | onnx  (onnx used if models/signs.onnx exists)
+  template_dir: "signs"     # real sign crops go here, named <kind>.png (see signs/README.txt)
+  onnx_model: "models/signs.onnx"
+  onnx_imgsz: 320
+  onnx_conf: 0.45
+  onnx_nms: 0.45
+  roi_top: 0.08
+  roi_bottom: 0.78
+  sign_size_m: 0.06         # sign face size (6 cm)
+  min_area_px: 260          # smaller = detect from further away
+  min_side_px: 16
+  max_side_px: 220
+  min_solidity: 0.88
+  red_s_min: 110
+  red_v_min: 70
+  blue_s_min: 110
+  blue_v_min: 60
+  yellow_s_min: 110
+  yellow_v_min: 110
+  green_s_min: 80
+  green_v_min: 60
+  fill_tol: 0.22
+  circ_tol: 0.07            # silhouette vs enclosing circle (octagon .90, circle .97, square .64)
+  min_symbol_frac: 0.06     # white symbol/text must cover this much of the sign face
+  max_symbol_frac: 0.75
+  accept_score: 0.55
+  margin: 0.08              # best must beat second by this, else say nothing
+  vote_m: 6
+  vote_k: 3
 
 crosswalk:
-  # Zebra = several bright horizontal stripes across the lane.
   enable: true
-  roi_top: 0.60
-  roi_bottom: 1.00
-  min_stripes: 3
-  stripe_v_min: 160
-  debounce_frames: 3
-  stop_hold_s: 3.0          # dwell at a crossing before proceeding
+  min_stripes: 3            # zebra: >=3 bars across the lane
+  row_frac: 0.65            # a bar row is white over this fraction of the lane interior
+  bar_min_m: 0.02           # stripes / stop line are 2-7 cm thick
+  bar_max_m: 0.07
+  vote_m: 4
+  vote_k: 3
+  stop_hold_s: 2.0
+  max_wait_s: 30.0          # wait for a pedestrian to clear (never drive into one)
+  cooldown_s: 4.0
+  stop_margin_m: 0.06       # stop this far before the first stripe
+
+bay:
+  enable: true              # parking-bay delimiter bars beside the lane (bird's-eye)
+  strip_m: 0.30             # look this far beyond the lane line
+  cov: 0.55
+  length_m: 0.765           # spec: 76.5 cm
+  depth_m: 0.35
 
 stop_sign:
   stop_hold_s: 3.0          # full stop dwell at a stop sign
@@ -152,40 +202,69 @@ ramp:
   straighten_bias: 0.6      # reduce steering authority on the ramp
 
 roundabout:
-  # Detected by sign + the curved/annular lane geometry.
+  direction: "ccw"          # ccw = right-hand traffic (ring turns LEFT). cw = turns right
   enter_speed: 60
-  circulate_speed: 65
-  # Yield: wait until left sector (traffic comes from the left in RHD-style)
-  # is clear beyond this distance before entering.
+  circulate_speed: 55       # slow inside the ring
+  ld_scale: 0.65            # shorter look-ahead => harder, tighter steering in the ring
+  slew_deg_per_tick: 8      # allow fast steering changes inside the ring
+  min_steer_deg: 14         # steering floor while the ring is curving
+  blind_steer_deg: 18       # constant-radius arc if the ring lines are missing
+  curved_k: 0.8             # |curvature| (1/m) that counts as "in the ring"
+  straight_k: 0.4           # below this after curving = straight exit lane
+  straight_hold_s: 0.35
+  min_circ_s: 1.2
+  max_circ_s: 14.0
+  exit_number: 1            # TUNE: which exit to take (1 = first exit)
+  exit_s: 1.2               # keep exit-speed/steering this long after leaving
+  yield_to_left: true
   yield_side_clear: 35
   yield_max_wait_s: 6.0
-  # Timed circulate fallback if lane cues are weak inside the ring.
-  circulate_min_s: 1.5
-  exit_turn_bias: 10        # extra steering toward the exit lane
 
 obstacle:
-  # Static + dynamic handling using 3 ultrasonic sectors + vision blob.
   enable_avoidance: true
-  brake_distance: 30        # begin slowing
-  avoid_distance: 22        # begin steering around
-  clear_distance: 35        # considered clear again
-  dynamic_wait_s: 2.0       # for a moving obstacle, pause & re-check first
-  nudge_deg: 14             # steering offset used to skirt a static obstacle
-  commit_overtake: false    # TUNE: enable only for Finals overtake segment
+  overtake_enable: false    # FINALS ONLY: also pass a MOVING car (default: only pass a motionless one)
+  highway_pass: false       # never cross the highway separator
+  static_range_cm: 6        # front range varying less than this over the wait = motionless
+  ped_zone_s: 15            # after a crosswalk sign/paint, an obstacle is treated as a pedestrian
+  ped_wait_max_s: 40
+  vision_enable: true
+  blob_frac: 0.06           # road-segmentation hole (fraction of corridor) = obstacle
+  vote_m: 4
+  vote_k: 3
+  brake_distance: 90        # sonar governor starts slowing
+  detect_distance: 65       # obstacle decision distance (needs ~0.5 m to swing around it)
+  avoid_distance: 22        # inside this the car never moves forward (Nano hard-stops at 15)
+  hard_stop_cm: 17          # during a pass: stop dead if the front sonar reads this
+  clear_distance: 70
+  dynamic_wait_s: 3.0       # wait first: moving obstacles usually leave
+  commit_pass: true         # after waiting, steer around a static obstacle
+  prefer_side: "left"       # shift out into the other lane on this side
+  shift_m: 0.30
+  out_dist_m: 0.30          # forward distance over which the lane change is made
+  side_clear: 22
+  side_seen: 30
+  pass_clear_s: 0.35
+  pass_blind_s: 1.8
+  pass_max_s: 5.0
+  cooldown_s: 2.0
 
 parking:
-  # Parallel/perpendicular bay found by a gap in the side ultrasonic profile.
   enable: true
-  type: "parallel"          # "parallel" or "perpendicular"
-  search_speed: 55
-  bay_min_length_cm: 30     # a gap this long on the side = candidate bay
-  side_wall_near: 15        # too close to the near boundary line
-  # Simple timed maneuver primitives (seconds); robust and repeatable.
-  p1_reverse_s: 1.2         # back in, wheels turned
+  auto_from_sign: true      # parking sign starts the routine (also: PARK command)
+  type: "parallel"
+  bay_side: "auto"          # auto = side of the parking sign in the image; or left | right
+  zone_end_ends_search: true  # 2nd parking sign (zone end) stops the bay search
+  align_back_m: 0.10
+  search_speed: 50
+  bay_open_cm: 45           # side sonar beyond this = open bay (backup to the painted bay lines)
+  bay_detect_s: 0.25
+  search_timeout_s: 8.0
+  align_s: 0.45
+  p1_reverse_s: 1.2
   p1_steer_deg: 26
-  p2_counter_s: 1.0         # straighten with opposite lock
+  p2_counter_s: 1.0
   p2_steer_deg: -22
-  p3_center_s: 0.6          # final nudge to center in the bay
+  p3_center_s: 0.6
   park_speed: 55
 
 state_machine:
@@ -208,3 +287,117 @@ autosave:
   branch: "autosave/pi-tuning"   # NEVER your manual branch (main)
   remote: "origin"
   include_globs: ["pi/config.yaml", "pi/*.py", "logs/*.csv"]
+
+segmentation:
+  # Road = low-saturation pixels near the mat's median brightness (bird's-eye).
+  s_max: 90
+  v_band: 70
+  close_k: 15
+
+nav:
+  a_lat_max: 0.9            # m/s^2 lateral accel budget -> curve speed limit
+  low_conf: 0.35            # lane confidence below this -> slow
+  sign_min_conf: 0.55
+  notice_m: 1.2             # start tracking a sign inside this distance
+  light_notice_m: 1.4
+  pending_max_s: 6.0
+  cooldown_s: 4.0
+  stopline_margin_m: 0.05   # stop with the bumper this far before a painted stop line
+  obstacle_ticks: 3         # sonar front must stay under avoid_distance this many ticks
+  trigger_m:                # camera-to-sign distance at which the event fires
+    stop: 0.35
+    crosswalk: 0.30
+    roundabout: 0.30
+    parking: 0.40
+    noentry: 1.0              # lane change needs ~1 m to complete (sign is in view 0.9-1.5 m)
+    highway_entry: 0.25
+    highway_exit: 0.25
+    highway_toggle: 0.25
+
+calibration:
+  enable: true              # chessboard auto-calibration (bird's-eye matrix) at the start
+  inner_cols: 6             # 7x6 squares -> 6x5 inner corners (across the lane x along the lane)
+  inner_rows: 5
+  square_m: 0.05
+  use_intrinsics: true      # constrain the fit with camera.hfov_deg (much more stable than a free homography)
+  max_d0_m: 0.45            # reject a fit whose BEV would start farther than this ahead of the image bottom
+  verify_width_tol: 0.10    # reject a board fit if the lane lines in view are not parallel / lane_width_px apart (+-10%)
+  max_rms_mm: 8             # reject fits worse than this
+  fov_margin_px: 12
+  min_top_v_frac: 0.12
+  lat_need_m: 0.27          # lane +/- this must be in view at the BEV bottom row
+  startup_wait_s: 3.0       # on START with no saved calibration: look for the board this long first
+  use_saved: true           # reuse data/calibration.json when the board is not visible (mid-track starts)
+  file: "calibration.json"  # stored next to the config file
+  attempt_every: 2          # frames between board searches while holding
+
+start:
+  wait_for_green: true      # start traffic light: hold on red/yellow, go on green
+  light_wait_s: 2.5         # no light seen for this long -> just go
+  max_hold_s: 40
+
+udp:
+  enable: true              # Wi-Fi UDP light broadcasts (payload parsed leniently, see aux_io.py)
+  bind: "0.0.0.0"
+  port: 5007                # TUNE: the port the organisers announce
+  max_age_s: 1.5
+  start_id: null            # light id of the START light (null = the only/any light)
+  intersection_id: null     # light id facing your approach at the intersection (null = vision only)
+  int_map: {0: red, 1: yellow, 2: green}
+
+imu:
+  enable: false             # MPU6050 on I2C for ramp pitch (optional)
+  bus: 1
+  addr: 0x68
+  invert: false
+
+tunnel:
+  dark_v: 70                # whole-frame median brightness below this = tunnel / very dark
+  speed: 75                 # PWM cap inside
+
+route:
+  # What to do at each signed/lit intersection after the stop, in order. Unlisted = straight.
+  # values: straight | left | right      e.g. [straight, right, left]
+  intersections: []
+  cross_dist_m: 0.55        # drive-through length for "straight" (lane lines are absent there)
+  right: {steer_deg: 22, dist_m: 0.60}
+  left: {steer_deg: -12, dist_m: 1.15}
+
+noentry:
+  # NO-ENTRY sign in our lane: like real traffic, move into the other lane (never enter the blocked one).
+  enable: true
+  multi_lane: true          # true = a same-direction lane exists beside us (change into it).
+                            # false = single road: skip the lane change, go straight to `fallback`
+  lane_shift_m: 0.37        # one lane width, centre to centre
+  out_dist_m: 0.50
+  hold_m: 1.3               # stay in the other lane this far after the shift, then come back
+  prefer_side: "left"       # (highway: always right, the separator is on the left)
+  plan_wait_s: 3.0          # no free lane beside us: wait this long (a car may leave), then use `fallback`
+  fallback:                 # used when there is no free lane to change into (multi_lane false, or both lanes blocked)
+    try_other_road: true    # 1) turn onto a side road if that side is open and a lane is really there
+    detour_order: [right, left]
+    detour_side_cm: 45      #    side sonar must read at least this (an opening, not a wall/car)
+    verify_s: 1.5           #    no lane found this long after the turn = no road there
+    mode: "uturn"           # 2) uturn | forward | stop      (uturn only if the road is not one-way)
+    after_refused: "forward"  # when the U-turn is not allowed (one-way / highway / no room): forward | stop
+    forward_cooldown_s: 10  #    after crossing forward or turning round: ignore the sign this long
+
+oneway:
+  # ONE-WAY sign: traffic flows one way - no U-turn, never reverse (only parking and the legal 3-point turn may back up).
+  no_reverse: true
+  hold_s: 60
+
+uturn:
+  # Three-point turn (forward arc, reverse arc, forward arc). Never used on a one-way road.
+  enable: true
+  direction: "left"         # right-hand traffic: turn round to the left
+  steer_deg: 30             # lock used (clamped to steering.max_deg)
+  speed: 55
+  reverse_speed: 50
+  arcs_m: [0.38, 0.25, 0.62]  # forward / reverse / forward arc lengths (m). Tuned in sim for wheelbase 0.20 m, 30 deg lock -> ~175 deg, ends ~0.35 m to the left. RE-TUNE on the car. "auto" = pi*R/3 each
+  arc_scale: 1.0            # TUNE: >1 turns more per arc
+  max_reverse_m: 0.45       # no rear sensor: cap each reverse leg
+  need_front_cm: 30
+  allow_when_oneway: false
+  on_highway: false         # separator: never
+  max_s: 25

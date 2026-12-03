@@ -193,3 +193,18 @@ agv run --no-update                    run the saved copy (competition)
 agv autostart hold|race|off|status     boot behaviour on power-on
 agv status                             where everything is / what's plugged in
 ```
+
+---
+
+## v3 additions (final-round build)
+
+- **Chessboard auto-calibration**: on `START` the car holds still for ~3 s and looks for the start chessboard; on success the bird's-eye matrix is saved to `pi/calibration.json` and reused on later runs. Manual: `echo CALIB > /tmp/uamc_cmd`, forget it with `CALIB:CLEAR`.
+- **Start-light gate** (`start:` in config): waits for green (UDP or camera), goes anyway if no light is seen.
+- **UDP lights** (`udp:` — set the real `port`; test with `echo "UDP:1:green" > /tmp/uamc_cmd`).
+- **Route at intersections** (`route.intersections: [straight, right, left]`), pedestrian-zone waiting, static-vs-moving obstacle logic, highway no-pass, IMU ramp (optional), tunnel speed cap.
+- Full audit + coverage matrix + limits: see `AUDIT.md`. Tests: `python3 pi/tests/sim_tests.py` (122 checks) and `python3 pi/tests/smoke_main.py`.
+
+New commands: `CALIB`, `CALIB:CLEAR`, `UDP:<payload>`.
+
+### No-entry / one-way (yaml: `noentry:`, `uturn:`, `oneway:`)
+Lane change → other road → U-turn → forward/stop, each step switchable. One-way roads never get a U-turn and the car never reverses (except parking). See `AUDIT.md` §2b.
