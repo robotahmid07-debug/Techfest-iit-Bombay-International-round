@@ -1,1 +1,17 @@
 Upad your codes here
+How to use this or test iteration:
+downlaod the zip (fodler the one you one to test) for any of the iteration you wnat to test
+then extract it then write this script()(Repalce the src path to the original downeaod and extracted path)
+
+$src = "C:\Users\USER\Downloads\uamc_car_v3 (8)\uamc_car"
+
+git clone https://github.com/robotahmid07-debug/Techfest-iit-Bombay-International-round.git "$env:TEMP\techfest_repo"
+$dest = "$env:TEMP\techfest_repo\Autonomou car\Fina round code"
+New-Item -ItemType Directory -Force -Path $dest | Out-Null
+Copy-Item -Path "$src\*" -Destination $dest -Recurse -Force
+Copy-Item -Path "$src\.gitignore" -Destination $dest -Force
+
+cd "$env:TEMP\techfest_repo"
+git add -A
+git commit -m "Add final round code (full tree)"
+git push origin main
