@@ -1,1 +1,21 @@
 Uplaod your files here
+
+
+
+
+
+uamc-car-v7.zip has the drive-mode switch and the freeze fix, 163/163 tests passing. But I have to answer your question straight: it still does not finish the full track and park. I'd rather tell you that now than have you find out at Techfest.
+
+What the run actually did. 19.8 m in, coming west along the boulevard, it crossed a solid line and drove inside the Uniri Square block — the big empty slate area with no markings — and lost every line it had. The first time it then sat frozen for 650 s. After my fix it keeps moving, but it still leaves the road at that same junction. Best honest figure: about 39 m of the ~60 m circuit, with six lane departures.
+
+Why Ackermann plus differential doesn't save it. Those give it a 0.49 m turning circle — the turns on this track are all well within reach, and it does hold a straight lane to 1.6 cm. The failure isn't tightness. At that junction the painted lines simply stop for a couple of metres, and a lane follower with nothing else to go on carries straight on. No amount of steering authority helps when there's nothing to steer by.
+
+The drive modes you asked for are in, as drive.mode / dashboard / agv drive. At 20° lock and PWM 170: both gives 201/85 and swings to 201/−102 when pure pursuit wants 40° (inner wheel reversing); ackermann 201/139; differential 170/108 and 170/−102; off 170/170.
+
+What would actually get you a finished lap, in order of effect:
+
+Wheel encoders on the two rear motors. The car currently guesses its speed from the PWM it asked for, so dead reckoning drifts over 60 m and the route plan can only be a hint. With encoders the planned turns fire where they should and this specific failure goes away. It's the one hardware change I'd push for.
+A junction detector in the vision — so it knows it's at a decision point and holds its heading across the gap instead of drifting over the line.
+If neither is ready, drive the outer circuit — start → Cuza Voda → roundabout → highway → west loop → speed curve → boulevard. That's the part it already drives well, and it avoids the city grid entirely.
+
+I can build (2) and re-plan the route for (3) if you want to push on tonight. Tell me which and I'll start.
