@@ -1,0 +1,129 @@
+Upload your codes here:
+Exactly right — the wins have come from management, not sensing. Let me push on that class. Three candidates: the plan buffer may be overflowing on long routes, the node table size itself, and the exploration order.
+
+PLAN_MAX never overflows — ruled out. And raising MAX_NODES is a trap: it helps only on arenas denser than anything likely, and the worst case goes negative (dry-run timeout) because more table means more exploring.
+
+But that exposed something: the node brake at 33 is accidentally acting as the exploration limiter, and 36 happens to be well-tuned for Fig.1 density. That's fragile. Let me make it explicit and find the value that's best across tracks.
+
+Budget 33 is optimal or tied at every density we can afford — and going beyond it (via a bigger table) actively hurts at Fig.1 density. So v11's setting is already right. Another null, but it validates it.
+
+That leaves the last lever: 54 of 71 dry-run seconds are driving. Let me attack the exploration order.
+
+Far-from-END-first gains +6.5 at Fig.1 density but loses 9.5 on dense — inconsistent, and you asked specifically for consistency. Rejected.
+
+Three more nulls. So let me stop chasing the mean and look at what you actually said — consistency. v11's worst case is 24.7 on dense arenas. Let me find out what produces those.
+
+Every single dry-run failure is the 180-second time limit — not a sensor error, not a graph error. And at Fig.1 density it's only 1.2%; it's 9% on arenas denser than anything you'll likely see. Let me confirm the mechanism.
+
+Confirmed, and it's a single precise chain: table overflows → graph binned → falls back to wall-following → wall-following cycles on a looped maze → 180 s timeout. 100% of failures.
+
+And I can see the cause: v10 tolerates ambiguous merges by creating duplicates, which consume slots. The fix is to merge aggressively exactly when memory is scarce — a wrong merge costs ~90 points, an overflow costs ~280.
+
+Pressure merging: no effect. So the dense arenas genuinely need more nodes than the table holds — not a duplicate problem.
+
+That leaves the last link in the chain: once the graph is binned, the bot wall-follows, and wall-following cycles on looped mazes. Let me break that.
+
+That's the one. Randomising the tie-break once the map is binned:
+
+	dry-run failures	worst case	score
+dense	8.8% → 3.2%	24.7 → 98.7	301.2 → 307.0
+very dense	9.2% → 5.2%	−0.5 → 74.3	259.7 → 262.8
+
+A fixed hand-rule is why a wall-follower cycles forever in a looped maze. Shuffling the priority breaks the periodicity so it covers the arena instead of circling. That's the consistency you asked for.
+
+Meshmerize_14CH_LFR_v12.ino. Your diagnosis was right again — it was management, and instrumenting the bad runs found a single failure chain.
+
+Every dry-run failure was one thing
+
+100% of them. Not sensing, not merging, not the planner.
+
+The last link is the attackable one: a fixed left-hand rule is precisely what makes a wall-follower loop forever in a maze with cycles — the walk becomes periodic and can never escape. v12 shuffles the L/S/R priority with a cheap LCG whenever the map has been binned. The walk stops being periodic, the arena gets covered instead of circled, and the bot finds the box. Nothing changes while the graph is healthy.
+
+arena	dry-run failures	worst run	score
+Fig.1 ~28	1.0% → 0.8%	99.4 → 74.4	365.1 → 365.3
+dense ~36	8.8% → 3.2%	24.7 → 98.7	301.2 → 307.0
+xdense ~47	9.2% → 5.2%	−0.5 → 74.3	259.7 → 262.8
+
+The mean barely moves — the worst case improves enormously, which is what "consistent across tracks" actually means. A run that times out scores ~25. One that finishes scores 250+.
+
+Five more things tested and rejected this round
+PLAN_MAX overflow — never happens, 0.0% at every density. Ruled out as a bug.
+MAX_NODES 44 and 52 — worse at Fig.1 density (362.8 and 363.2 vs 367.8), and the worst case goes negative, because a bigger table buys more exploring and the dry run then overruns 180 s. 36 is correct, and not just for RAM reasons.
+Explicit exploration budget — swept 18 to 33 nodes; 33, which is what MAX_NODES−3 already gives, is optimal or tied at every density.
+Explore away from the box first — +6.5 at Fig.1 density but −9.5 when dense. Inconsistent, so rejected.
+Merge aggressively under table pressure — no effect. The dense arenas genuinely need more nodes than the table holds; duplicates aren't the cause.
+Final standing
+technique	sample arena	Fig.1-density random	dense random
+left-hand LSRB + compression	285.3	255.5	193.3
+right-hand RSLB + compression	293.7	248.4	194.7
+graph planner, no exploration	285.3	298.0	241.6
+v2 graph + explore	335.0	333.0	264.6
+v9 loop relaxation	385.8	353.8	285.8
+v10 split-on-mismatch	390.5	365.8	293.6
+v11 dead-end pruning	390.5	366.1	302.6
+v12 randomised fallback	390.5	366.7	309.3
+
++105 over your uploaded baseline, +105 over classical wall-following, and on dense arenas +116 over LSRB with less than a tenth of its failure rate.
+
+Everything since v9 has come from exactly what you identified: exploration management, storage management, and what the algorithm does when it's wrong — not from sensing or tuning. EEPROM layout unchanged since v8, so settings carry over.
+
+Meshmerize 14CH LFR v12
+INO
+Meshmerize sim v12.tar
+GZ
+
+whre v12 wins an is the shotrst stil capped in 88%
+
+Two precise questions. Let me answer the second one with a measurement rather than a restatement — I'll categorise exactly what the non-shortest runs are doing on your actual arena.
+
+Precise answer, 120 runs on your actual arena:
+
+Found it — and the cap can be broken. On your arena, raising the exploration budget from 33 to 36 nodes takes shortest from 90% to 93%.
+
+The key: dead-end pruning means creating 36 nodes only occupies ~25 slots, so the budget doesn't have to be tied to the table size. Let me verify that works at MAX_NODES=36.
+
+Conflict: budget 36 wins by +5 on your real arena but loses 2.7 on my random Fig.1-density set. The real-arena sample was only 120 runs, so the difference is within noise. Let me settle it properly.
+
+Settled with 450 runs each: budget 36 gives +1.7 points over 33, not the +5 the smaller sample suggested. It was mostly noise, and it costs 2.7 on random arenas. Not worth changing — v12 stands as shipped.
+
+Where v12 actually wins
+
+Not on your arena. v11 and v12 both score 390.5 on Fig. 1, identically. The graph never gets binned there (0% of runs), so the randomised fallback never fires.
+
+v12 wins only where the table overflows:
+
+	v11	v12
+sample arena	390.5	390.5 — no change
+Fig.1-density random	366.1	366.7
+dense ~36 nodes	302.6	309.3
+dry-run failures, dense	8.8%	3.2%
+worst run, dense	24.7	98.7
+worst run, very dense	−0.5	74.3
+
+So it's insurance, not an upgrade. It costs nothing and does nothing on the expected arena; if the organisers hand you something denser than Fig. 1, it roughly triples your survival rate on the runs that would otherwise time out. Given the rules say the real arena is "alterations in the path", that's worth carrying.
+
+Is shortest still capped at 88%?
+
+It's 89% on 450 runs of your arena — the 88% figure came from a 24-run sample. And the composition has changed completely:
+
+outcome	share
+shortest path found	89%
+dry run never finished	0%
+map binned, fell back to raw route	0%
+plan unfollowable, deviated en route	5.8%
+followed the plan, but it wasn't the best one	5.6%
+
+The two failure modes that used to dominate are now gone on this arena. What's left splits almost evenly:
+
+5.8% — map error. A wrong merge put an edge where there isn't one, so the planned turn isn't available when the bot gets there.
+5.6% — map incomplete. Those runs mapped 93.2% of edges and their route came in 9.9% over optimal. Roughly two edges of thirty-three went unexplored, and the shortcut was in them.
+
+I tried fixing the second half by raising the exploration budget — that's what the 450-run test above was. It converts about one percentage point, which is inside the noise, and costs points on loopier arenas. So the cap is real.
+
+What the cap means
+
+~89%, split evenly between map accuracy and map completeness. Both come from the same root: every merge decision rests on a position estimate built from PWM × time. Relaxation (v9) recovered most of what's recoverable from that signal — it took this from 54% to 88%. The remaining 11% is the part where the signal genuinely isn't there.
+
+In expected-score terms you are now leaving about 19 points on the table from the shortest-path bonus, out of a theoretical ceiling of ~438. v12 scores 390.5. The gap is 19 points of shortest-path and ~28 points of dry-run time, and I've now failed to recover either across roughly fifteen tested ideas.
+
+If you want to break 89%, it needs a second source of position information — encoders are the obvious one. Everything available from the sensor array and the clock has been extracted.
