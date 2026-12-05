@@ -1,1 +1,58 @@
 Uplaod your codes here
+
+
+
+
+
+Both fixes plus overshoot tolerance. Let me apply them to v4.
+
+Syntax clean. The decision logic is untouched so the sim numbers stand; let me just verify the derived node cost stays inside the measured-safe band, including at the extremes of the settings ranges.
+
+No overflow anywhere in the settings range, and it clamps to 120 — the measured-safe ceiling — at the extremes. v5 defaults give 88.
+
+Meshmerize_14CH_LFR_v5.ino is the final build. Four changes, all aimed at making an overshooting creep harmless rather than fatal.
+
+1. Entry brake — stops the overshoot at source
+cpp
+if (curSpeed - cfg[P_CREEP_PWM] >= BOOST_CUT_MIN_DROP) {
+  motorsShortBrake(); delay(NODE_ENTRY_BRAKE_MS);   // 12 ms
+}
+
+First thing in scanNode(), reusing the same threshold as your existing BOOST_CUT logic. It only fires when the entry speed is genuinely above the creep speed, so slow entries are untouched. This also improves the odometry: handleNode books the nominal creep distance into legAcc, and the real distance is now closer to nominal instead of 30% long.
+
+2. Exit latch — a branch no longer has to light two wing sensors
+cpp
+if ((actMask & MASK_CORE) != 0) {
+  if (actMask & MASK_WING_L) { runL++; bestL = max(bestL, runL); } else runL = 0;
+  ...
+}
+ex.L = (popcount16(latchL) >= 2) || (bestL >= WING_RUN_MIN);   // 3 reads
+
+The guard is the important part. The run counters only advance while the core still holds the main line — that's what distinguishes "a branch is passing under my wing" from "I have drifted off the line". If the core is empty, the counters reset, so this cannot invent an exit while the robot is wandering. A phantom exit would be as damaging as a missed one: it becomes an unexplored frontier the bot later tries to drive into and finds nothing.
+
+3. Pivot recovery ladder — the real overshoot tolerance
+
+An overshooting creep leaves the outgoing line offset from the pivot centre, so the array can sweep past the 4-sensor core window and the whole run used to die with TURN FAIL. Now:
+
+Normal pivot at TURN pwm.
+Retry at 2/3 PWM — a slower pivot overshoots the lock window far less, which is usually all it takes.
+Only if no side line has to be skipped: accept the line anywhere on the 14 sensors, then slow-finish into the centre (the existing anyLine path).
+
+Note stage 3 is deliberately skipped when skip > 0 — relaxing the lock during a junction U-turn would grab the very side line it was supposed to pass. And the robot is never translated during recovery: after a pivot timeout its heading is unknown, so a blind reverse or forward nudge would make things worse, not better. All three stages only run on a path that previously aborted the run.
+
+4. Planner node cost updated
+
++71 ms → +83 ms to account for the entry brake. With v5 defaults that gives a node cost of 88 units. I checked the formula across the entire settings range — no 32-bit overflow anywhere, worst case accScale 2275, and it clamps to 120, which plantest showed is still exactly-optimal territory (degradation only starts at 160).
+
+One thing already fine
+
+The straight-exit vote needs no change — it's overshoot-proof in both directions by construction. Past the junction the centre sees nothing (ctrCnt == 0); short of it the centre is still on the wide junction patch (thick10 ≥ WIDE_X10). Either way ex.S correctly comes out false.
+
+What I could and couldn't verify
+Syntax: clean against Arduino/U8glib stubs, no warnings.
+Node-cost math: verified across the full settings range, as above.
+The simulator cannot measure these three fixes. It takes the exit set from ground truth and has no pivot-failure model at all, so there is nothing for it to score — the decision logic is byte-for-byte the v4 logic and those numbers (388.7 pts, 1.3% failures at 7% noise) still stand. The overshoot estimate I gave you earlier, 25–35 mm, was physics from ~300 g and 3–5 m/s² of back-EMF braking, not a measurement.
+
+So the thing to actually check on the board: run a dry run on a junction-heavy section, and watch whether MISM ever appears on the run screen and what PATH kind shows on the menu afterwards — G means the graph was trusted and planned, R means it fell back to the raw route. If you see R often, the exit scanning is still missing branches and I'd raise NODE creep by 20–30 ms before touching anything else.
+
+Settings table is unchanged from v4, so EE_CFG_MAGIC stays 0xC4 and your saved config and measured CREEP mm carry straight over.
