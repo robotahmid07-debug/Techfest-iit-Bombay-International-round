@@ -1,0 +1,71 @@
+Uplaod your codes here
+
+
+
+
+
+Good idea, and it's testable. You're describing DFS that visits every junction, and when a branch dead-ends, pruning it out of the map so it stops costing node-table space and dead-reckoning burden.
+
+I tested dead-end reclamation back at v7 and it lost 14 points — but the architecture has changed completely since (relaxation, split-on-mismatch, ambiguity tolerated). It deserves a re-test.
+
+Now this is a real finding — and it flips with density:
+
+	pruning off	pruning ON
+sparse	411.7	411.0
+Fig.1 density	365.8	361.0
+dense	293.6	305.4
+very dense	255.0	271.6
+
+Pruning frees node-table space, which releases the exploration brake — that pays when the table is the constraint and wastes dry time when it isn't. Let me separate those two effects.
+
+Your idea works — once I separate it from the exploration brake:
+
+	v10	pruning + honest brake
+sparse	411.7	411.1
+Fig.1 density	365.8	366.1
+dense	293.6	302.6
+very dense	255.0	259.3
+
+Graph-loss at high density halves (23.1% → 13.4%) and failures drop (16.6% → 15.9%). Writing it in.
+
+Meshmerize_14CH_LFR_v11.ino — your idea, and it's the first thing in three rounds that earned its place.
+
+What you were right about
+
+A dead end can never lie on a shortest route — planShortest already refuses to pass through one — and it can never hold an unexplored frontier either. Once the bot has walked back out, its table slot is pure overhead. And it's always the most recently allocated node, because nothing can be created between going in and coming back out. So reclaiming it is safe and exact, not a heuristic.
+
+Fig. 1 needs 29 graph nodes. After pruning: about 20.
+
+Why my earlier attempt at this lost 14 points
+
+The exploration brake watches nNodes. So handing slots back silently buys more exploring, and at 1 point per second of dry run, extra exploring doesn't pay unless the table was actually the binding constraint. That's what sank it at v7.
+
+v11 brakes on nodes ever created, not nodes currently held. Now the two effects are separate: pruning frees space, and the brake still stops at exactly the point it always did. That one change turns a −14 into a win:
+
+arena	v10	v11	graph binned	failures
+sparse ~20	411.7	411.1	0.0% → 0.0%	1.9% → 1.9%
+Fig.1 ~28	365.8	366.1	2.5% → 2.2%	12.8% → 12.8%
+dense ~36	293.6	302.6	18.4% → 13.1%	25.3% → 22.5%
+xdense ~47	255.0	259.3	23.1% → 13.4%	16.6% → 15.9%
+
+Free where the table was never tight, worth 4–9 points where it was, and it halves the graph-loss rate at high density. Given the rules say the competition arena "will consist of alterations in the path", that's exactly the insurance you want — Fig. 1 already uses 29 of 36 slots before pruning.
+
+On the sample arena itself it's identical to v10 (390.5) because that arena never ran out of table. The gain is all in the headroom.
+
+The final standing
+technique	sample arena	shortest
+left-hand LSRB + compression	285.3	0%
+right-hand RSLB + compression	293.7	0%
+graph planner, no exploration	285.3	0%
+v2 graph + explore	335.0	54%
+v9 loop relaxation	385.8	88%
+v10 split-on-mismatch	390.5	88%
+v11 + dead-end pruning	390.5	88%
+
++105 points over the uploaded baseline, +97 over classical wall-following, and the node table now has ~45% more effective capacity for whatever arena they actually set up.
+
+One thing to note before the event
+
+The t_act on the sample arena reads 17.6 s against v9's 11.9 s. That's not a slowdown of the winning runs — the T column is identical at 121.0, so the 88% that find the shortest route still run it in ~12 s. The mean is dragged up by the runs that deviate and take a longer path home. Worth knowing so the number doesn't alarm you on the day.
+
+EEPROM layout is unchanged from v8, so your saved settings and measured CREEP mm carry straight over. meshmerize_sim_v11.tar.gz reproduces all of it — ./hw E12 0.07 8 is the experiment above, including the naive version that loses points, so you can see the difference the brake makes.
