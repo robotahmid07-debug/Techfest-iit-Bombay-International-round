@@ -1,1 +1,50 @@
 Upaldo your codes here
+
+
+
+
+
+Both files are the same sketch; the v3 one is a revision of the other (which is effectively v2 despite the identical header). 11 hunks, ~190 diff lines, all in the graph/explore/planner area — the line-following, sensing, calibration, display, motor and menu code is byte-identical.
+
+What changed in v3
+
+Graph capacity
+
+MAX_NODES 28 → 36, "28 was not enough for a fully explored arena".
+New done_t typedef (uint64_t when MAX_NODES > 32) and all three visited-set bitmasks in graphDistFrom / nearestFrontierDir switched from 1UL << i to (done_t)1 << i. This was a real bug in the old file waiting to happen: had you bumped MAX_NODES past 32 without it, nodes ≥32 would have been silently re-visited forever.
+
+Default tuning (CFG_DEF) — faster node handling, exploration on by default:
+
+Param	old	v3
+DRY speed	110	140
+CREEP pwm	70	130
+TURN pwm	110	160
+UTURN pwm	140	180
+NODE creep	400	210
+EXPLORE	0 (off)	1 (on)
+EXPLORE sec	100	140
+CREEP mm	83	95
+
+Note the added warning: CREEP mm must be re-measured via menu → TEST after touching CREEP pwm / NODE creep, since accScale (the odometry scale) is derived from it.
+
+Ambiguous loop-closure is now fatal to the graph. Old code set graphAmbig = true and just skipped the merge, then kept trusting the graph — so the same junction got entered twice as two nodes and the plan could be wrong. v3 also sets graphBad = true; graphWhy = 4, forcing the fallback to the raw physical route.
+
+Banking the first END contact. The biggest behavioural change. On first reaching the end box with explore-more armed, v3:
+
+saves pathLenAtEnd, compresses a copy and savePath()s it to EEPROM immediately, then restores the uncompressed prefix;
+sets runFinalMs and delay(600) so judges see the LED on the box;
+drops the old logToken('B').
+
+Then logToken() returns early whenever exploreMore is set — the raw log is frozen at the known-good route, which also stops RAW_MAX overflow during phase 2. And finishAtEnd restores pathLenAtEnd before falling back, so a failed/untrusted graph still replays a route that physically worked instead of giving up with pathLen = 0.
+
+Exploration strategy. Phase 2 used to chase only "useful" frontiers (ones that could shorten START→END). v3 chases any frontier (nearestFrontierDir(v, 0) instead of mode 1), reasoning that unseen checkpoints are worth 25 points each so coverage pays. It also stops when nNodes + 3 >= MAX_NODES, keeping three slots of head-room for nodes met on the way home.
+
+Frontier-direction safety. Every relTok(...) result in graphDecide is now guarded by exitAvail(t, ex). Previously, after a bad merge the planner could order a turn into an exit that doesn't physically exist, and pivotToLine would spin until PIVOT_TIMEOUT_MS and abort the run.
+
+Two things to watch
+RAM. On a Nano (2 KB SRAM) g[] grows 420 → 540 bytes, and planShortest's stack frame grows from 224 to 288 bytes for dist[MAX_NODES*4]. Worth checking the compiler's "global variables use N bytes" line and, ideally, free-RAM at the deepest call (planShortest from finishAtEnd) — that's the stack peak.
+Stale header. The v3 banner still says "MESHMERIZE v2" and "junction GRAPH (<=28 nodes)".
+
+Verdict: v3 is strictly the one to flash — it fixes two correctness bugs (the 32-node mask, trusting an ambiguous merge), removes a run-aborting failure mode, and guarantees the dry run never loses a route it already proved. Its defaults are more aggressive, so re-measure CREEP mm before the first dry run.
+
+The sim zip is a C++/Python harness (fw.h, maze.h, sweep.cpp, final.cpp, ens.cpp, build.py) — say the word and I'll run both firmware versions through it on the same mazes to put numbers on the above.
