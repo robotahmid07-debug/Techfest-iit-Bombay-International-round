@@ -1,0 +1,58 @@
+Upado the codes hrer
+
+
+
+
+
+Now I can see the real array — a polygonal arc with the 8 middle sensors on the forward-most section and each 3-sensor wing swept back. That confirms the swept geometry, and the set-back looks substantial relative to the 82 mm creep.
+
+Let me work the three things you asked for. First, where the dry run actually spends its time.
+
+Full coverage beats the A*-bounded rule (+11 and +24) because checkpoints are worth 25 each — so v3's choice holds up. Driving is 72% of dry time. Two more experiments: dry speed, and recovering from mask mismatches instead of discarding the graph.
+
+Mask-union reduces graph loss but converts it into run failures — net neutral to −5. Rejected. Dry speed looks like free points, but the sim doesn't model that faster driving is noisier. Let me test it honestly, with noise scaled to speed.
+
+With noise scaled to speed, DRY 130 is already optimal — the apparent gain from going faster was an artifact of holding noise fixed. Good to know; don't crank it.
+
+One more algorithmic idea. My relaxation only corrects nodes on the loop; everything hanging off it keeps a stale position and poisons later merges. Let me propagate the correction outward.
+
+Meshmerize_14CH_LFR_v9.ino is the final version.
+
+The algorithm change
+
+v8 corrected only the nodes lying on a closed loop. Everything hanging off it — dead-end stubs, branches explored earlier — kept its stale position and went on poisoning later merges. v9 carries each loop node's correction outward into the branch behind it, so the whole connected graph moves with the closure.
+
+Worth +8 points at Fig.1 density, shortest-path 65% → 70%, failures 7.1% → 5.4%. No new setting (it's part of RELAX pct), and the EEPROM layout is unchanged from v8, so your saved settings carry over.
+
+Against the baseline you uploaded
+	sample arena	40 random @ Fig.1 density	40 random @ ~36 nodes
+v2 as uploaded	284.1 — 0% shortest	273.5 — 15%	213.8 — 8%
+v7	335.0 — 54%	336.6 — 56%	265.1 — 32%
+v8	385.8 — 88%	347.7 — 65%	291.9 — 45%
+v9	385.8 — 88%	355.4 — 70%	290.1 — 45%
+
+On your actual arena: +101.7 points, shortest-path 0% → 88%, dry run 4/4 checkpoints, actual run 11.9 s.
+
+Three things I tested this round and did not ship
+Exit-mask union instead of binning the graph on a mismatch. Cuts graph loss 18.8%→15.0% but converts it into run failures. Net −5.
+Faster dry run. It looks like free points — until you scale odometry noise with speed, which is what physically happens. Then DRY 130 is already the optimum, and 190 scores 327 against 347. Your dry speed is right where it should be.
+A-bounded "useful frontiers only" exploration.* 12 seconds faster, but it skips junctions, and at 25 points per checkpoint that loses more than it saves (342 against 353). Full coverage stays.
+Dry-run efficiency — where the time actually goes
+
+Measured at Fig.1 density: 75 s = 54 s driving + 17 s node handling (83 node events × 201 ms) + 4 s u-turns.
+
+Driving dominates at 72%, and it's already at the speed/noise optimum. So the remaining lever is fewer node events, not a faster motor — 83 events for a ~29-node graph means a lot of re-walking. A smarter exploration order is the next real gain, and it's the one thing I'd build next.
+
+What the photo settles
+
+Your SENSOR_POS table already models the arc correctly — the wing spacings (35→50→61→68, so steps of 15, 11, 7) compress exactly as a segment that curves back should project. Whoever derived it from the photo did it right. I'm not changing it without a ruler.
+
+The set-back looks like roughly 30 mm at the wing tips against an 82 mm creep, which puts you inside the safe band — so v7's middle-bar exit evidence is belt-and-braces rather than load-bearing. That's the reassuring reading, but it's eyeballed from a photo at an angle, so the measurement I asked for still stands: sensor 0's longitudinal offset behind sensor 6/7. If it's past ~40 mm, raise NODE creep.
+
+Honest statement of where this lands
+
+88% shortest-path on your arena, ~5% run failure, all four checkpoints, LED. That is not the 100% you asked for, and I don't think 100% is reachable by dead reckoning alone — but the gap is now ~50 points, not ~170.
+
+The next step that would actually close it is merge verification: after a speculative merge, drive one of the candidate's known exits and check you arrive where the graph says. That converts a metric guess into a topological fact. I didn't build it because doing it properly needs rollback machinery to undo a merge cleanly, and I'd rather hand you something measured than something half-finished. Say the word and it's the next thing I do.
+
+meshmerize_sim_v9.tar.gz reproduces everything, including the rejected experiments — ./hw FINAL 0.07 6, ./hw E1, ./hw E3, ./hw E4.
