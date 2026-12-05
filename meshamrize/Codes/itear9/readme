@@ -1,0 +1,66 @@
+Try this this coud wrk still not sre it will work or not 
+
+
+
+
+
+This is the right question to end on. Let me attack the actual root cause instead of tuning around it.
+
+The measured bottleneck is that position estimates drift, so loop closures land on the wrong junction. That's a pose-graph problem, and there's a standard answer I haven't tried: when a loop closes, distribute the closure error back around the loop instead of silently snapping to the stored node.
+
+Relaxation works: +12 points at Fig.1 density, +22 on dense, shortest-path 32%→44%. And it should enable something else — better positions mean the merge tolerance can be tightened.
+
+Opposite of my hypothesis — looser is better. Missed loop closures cost far more than wrong ones. Let me push that direction.
+
+Optimum found: 100% relaxation with an 8% merge tolerance. Now the head-to-head you asked for, against the baseline you just uploaded — including building it at its real MAX_NODES of 28.
+
+At MAX_NODES=28 the sample arena (which needs 29 nodes) can't be solved optimally by anything — 0% shortest across the board. That alone justifies the table increase. Writing v8.
+
+Meshmerize_14CH_LFR_v8.ino plus the corrected simulator. And I owe you a correction first.
+
+I was wrong last message
+
+I told you ~70% was a hardware ceiling and that only encoders would move it. That was true of the algorithm I had, not of the problem. Changing the algorithm moved it to 88% on your sample arena. The pessimism was premature.
+
+The new algorithm: loop-closure relaxation
+
+Every version up to v7 threw away its most valuable piece of information. When the bot closes a loop — proves that the leg it just drove and a known path through the graph end at the same junction — the gap between where dead reckoning says it is and where that junction is stored is the accumulated drift around that loop, measured exactly. The old code snapped the robot onto the stored node and discarded it, leaving every node on the loop at its drifted position, so the next merge started from the same stale error.
+
+v8 feeds the discrepancy back around the loop: zero correction at the node the leg started from, full correction at the node just closed onto, proportional in between. That's single-loop pose-graph relaxation. It costs one walk down the distance field the merge test already computes — no extra driving, no extra sensors, no extra RAM.
+
+It also inverted a tuning decision. With stale positions, a loose merge gate merged the wrong junctions, so every version kept MERGE pct at 6. With the loop corrected, a missed closure costs far more than a wrong one — pct 8 now beats 6, and both beat anything tighter badly (pct 3 scores 282 against 352). Default is now 8.
+
+Baseline vs new, on your sample arena
+
+24 runs each, across 4/7/10% odometry noise, scored exactly as the rulebook does:
+
+config	checkpoints	t_dry	C	shortest	t_act	T	TOTAL
+v2 as you uploaded	4/4	30.9 s	149	0%	15.0 s	0	284.1
+v2 + EXPLORE on	4/4	92.3 s	88	12%	34.7 s	17	243.5
+v7	4/4	71.2 s	109	54%	12.2 s	75	335.0
+v8	4/4	76.5 s	104	88%	11.9 s	121	385.8
+
++101.7 over the baseline, +50.8 over v7. And across 40 random arenas with your real geometry: at Fig.1 density 273.9 → 353.1, at ~36-node density 214.2 → 291.6.
+
+One hard finding: at MAX_NODES 28 — what your baseline ships with — nothing wins. Fig.1 needs 29 graph nodes, so exploration dies before the graph closes and shortest-path is 0% for every configuration I tried, v8 included. 36 is not optional.
+
+Where the remaining points are
+
+Max possible on Fig.1 is ~438 (A=100, B=30, C with t_dry≈45, S=30, T with t_act≈12, L=5). v8 gets 385.8. The gap:
+
+~20 pts — shortest-path is 88%, not 100%. The remaining failures are wrong merges (bad% ~16%) that relaxation doesn't catch.
+~30 pts — exploration takes 76 s. A smarter exploration order would cut backtracking.
+
+So I'd no longer say encoders are the only path. They'd still help, but the next algorithmic step is cheaper: verify a speculative merge by driving one of the candidate's known exits and checking you arrive where the graph says. That turns a metric guess into a topological fact. I didn't build it because it needs rollback machinery to undo a merge cleanly, and I'd rather give you something measured than something half-finished.
+
+Two settings to know
+RELAX pct — 100 by default, 0 restores the old behaviour. If something looks wrong on the track, set it to 0 to isolate whether relaxation is involved.
+MERGE pct — now 8. Don't tighten it; tighter measured dramatically worse.
+
+N_CFG is 35, so EE_CFG_MAGIC → 0xC7 and saved settings reset to defaults on first boot.
+
+The simulator archive
+
+meshmerize_sim_updated.tar.gz has fw.h, run.h, maze.h, my hw.cpp sweep driver and gen_dense.py. It includes the bestActualTime fix — without it, "shortest path" is unachievable by construction and every tuning decision comes out wrong, which is exactly how v3–v6 ended up mistuned. Reproduce with:
+
+Everything above still rests on my estimate of your drivetrain (1000 rpm, 43 mm, ~180 cm/s loaded) and on SENSOR_POS being right. The three ruler measurements I asked for last time — wing sweep-back, centre sensor pitch, array-to-axle — are still the thing that would let me close the loop between these numbers and your actual robot.
