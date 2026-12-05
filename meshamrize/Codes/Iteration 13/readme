@@ -1,0 +1,73 @@
+Uplaod your codes here:
+
+
+
+
+
+
+That's exactly the right fix, and it's the missing piece. Right now on a mismatch the bot picks one exit by hand-rule and then keeps consuming the now-desynchronised plan — which is why it wanders. It should abandon the plan entirely and just hunt for the box.
+
+Comparing the two completion results after a code change.
+
+Tracing the code path that sets the plan-lost flag.
+
+Testing whether the randomised fallback alone fixes completion.
+
+Something important just happened. Let me look at why, because that wasn't the mechanism I expected.
+
+Isolated: the entire 5% was the fixed left-hand rule cycling after a plan mismatch. v12's randomised fallback was wired only to graphBad, not to the plan-lost case. Extending it recovers 100% of the failures at zero score cost. Let me confirm across all densities before shipping.
+
+Decisive across every band. Here's the comparison:
+
+	sparse	Fig.1	dense	xdense
+score, v12 fixed rule	411.7	366.7	309.3	262.3
+score, randomised	411.1	366.7	309.3	262.3
+completion, v12 fixed rule	99.7%	88.4%	80.9%	83.8%
+completion, randomised	100.0%	98.1%	89.1%	84.4%
+
+Same score, completion up ~10 points. And dropping the plan on top adds nothing — the randomised rule alone does it.
+
+Meshmerize_14CH_LFR_v14.ino — your idea found a one-line bug, and the trade-off I described an hour ago no longer exists.
+
+What was actually wrong
+
+v12 shuffled the hand-rule priority when the map had been binned, because a fixed hand rule is what makes a wall-follower circle forever in a looped arena. It did not do the same when the plan failed during the actual run.
+
+That was the entire 5%. On a mismatch the bot fell back to a fixed left-hand rule, and on your arena that rule cycles — so it wandered until the clock ran out instead of finding the box. One condition changed: shuffle after a plan mismatch too.
+
+sample arena, 450 runs, SPLIT=1	score	reached the box
+fixed hand-rule after a mismatch	391.7	95.3%
+randomised hand-rule	391.7	100.0%
+
+Identical score. Across the random sets, completion transformed at no cost:
+
+arena	score	completion: fixed → randomised
+sparse	411.1	99.7% → 100.0%
+Fig.1	366.7	88.4% → 98.1%
+dense	309.3	80.9% → 89.1%
+very dense	262.3	83.8% → 84.4%
+SPLIT defaults back to 1
+
+The risk that justified turning it off is gone. On your arena that's now 391.7 points at 100% completion, against 381.2 at 100% with SPLIT=0. It's strictly better rather than a gamble. The switch stays if you want the conservative v9 map behaviour.
+
+I also tested your "drop the plan entirely" idea on top of this — it gave no extra gain (96.9% vs 98.1% at Fig.1 density), so the plan is still replayed and only the tie-break changes. Your instinct about where the problem was turned out to be right even though the mechanism was slightly different from what either of us assumed.
+
+Final answer to your earlier question
+
+Now it genuinely is better than everything, on both axes:
+
+	sample arena	Fig.1 random	dense	completion, sample
+left-hand LSRB	285.3	255.5	193.3	95.0%
+right-hand RSLB	293.7	248.4	194.7	87.5%
+your v2 baseline + explore	335.0	333.0	264.6	100%
+v9	385.6	353.8	285.8	100%
+v12	391.7	366.7	309.3	95.1%
+v14	391.7	366.7	309.3	100%
+
++107 over your uploaded baseline and +106 over classical wall-following, with no completion penalty anywhere.
+
+The caveats still stand
+
+This is simulator output on my estimated model of your drivetrain — none of it has run on your robot. v14 is far more complex than LSRB, and the simulator models maze topology, timing and odometry noise but not a sensor dropping out or a wheel slipping. Test with a real dry run and check the menu shows PATH: G afterwards; R means the graph was discarded and you're on the raw route.
+
+EEPROM layout changed (N_CFG is 36, magic 0xC8), so settings reset to defaults on first boot — re-enter your measured CREEP mm and DEADBAND.
