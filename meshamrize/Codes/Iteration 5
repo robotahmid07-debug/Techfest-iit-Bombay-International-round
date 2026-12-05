@@ -1,0 +1,47 @@
+Uplaod your files here
+Good — this is a tuning + hardening pass, and your sim zip is the right way to do it rather than me guessing. Let me check what I can actually build and run here first.
+
+Two things jump out already: exploration is poisoning the graph ~11% of the time, and "shortest route found" is only 0–19%. Let me check the planner's cost scaling — I suspect it's badly mis-scaled for a drivetrain this fast.
+
+Found it — a harness artifact, not a firmware fault. tact is always exactly +0.251 s over the reference optimum, which is one node overhead: the replay pays a node event at the END box but the reference optimum never does. On a 6 s run that's 4%, so the "shortest" test could never pass.
+
+The planner is exactly optimal for node costs 6–120 and degrades at 160+, so I'll tighten my clamp into the measured-safe band.
+
+Meshmerize_14CH_LFR_v4.ino is ready. Everything below is measured on your own simulator, not guessed.
+
+First: I found a bug in the simulator
+
+bestActualTime() never charged a node event for arriving at the END box, but the replay always does. So every tact was exactly +0.251 s over the "optimal" reference — on a 6 s run that's 4%, past the 1.03 threshold, so the shortest-route bonus could never be earned. I corrected it in maze.h. With that fixed your planner hits the optimum exactly (ratio 1.000) on every arena with a complete graph. Your planner was never the problem; the harness was hiding it.
+
+Hardware model
+
+1000 rpm × 43 mm wheel = 135 mm/rev → 225 cm/s unloaded, ~179 cm/s on the floor. That's 2.4× faster than the drivetrain v2/v3 were tuned on (KV 0.435 → 1.04), which is why v3's numbers are wrong rather than just suboptimal. Results proved insensitive to my T90 and KV estimates (±20% moves the score <2%), so the tuning doesn't depend on guessing them precisely.
+
+The headline problem with v3 on this hardware
+
+v3 creeps at PWM 130 for 210 ms. On this gearing that's ~200 mm per junction — it drove right through every node. v4 creeps 90 PWM × 130 ms ≈ 82 mm, one sensor-to-axle length.
+
+Measured, 60 arenas × 5 seeds, EXPLORE on, 7% odometry noise
+	score	run failures	graph fallback	coverage	t_dry
+v3 defaults	342.9	4.7%	15.7%	86.4%	66.2 s
+v4	388.7	1.3%	11.7%	96.2%	65.5 s
+
+Holds across noise: +59 pts at 4%, +46 at 7%, +29 at 10%.
+
+Four reliability fixes behind that
+Merge-radius cap. The loop-closure tolerance was base + 6% × loop length with no ceiling, so on a long loop it exceeded the arena's grid pitch and silently merged two different junctions — this was causing graph poisoning even at zero noise. Now capped at base + 1.2 × shortest edge seen. I swept the cap: 0.3 and 0.5 pitch are worse (they miss real closures and overflow the node table), 1.2 is the only level that wins at realistic noise.
+Planner junction cost derived at run time. The true cost of passing a junction here is ~85 distance units; the #define was 6. Now computed from NODE creep + COOLDOWN + ACT speed through accScale, clamped to 120 — I verified the plan stays exactly optimal to 120 and degrades at 160.
+Frontier routes never pass through the END box (arriving there ends the dry run).
+The START stub learns its real exits instead of setting graphBad. No effect on the generated arenas (start is always degree-1) but it protects you if the real start line sits on a junction.
+EXPLORE toggle — kept, and you were right to insist
+
+The value depends on how the rulebook reads. If (150 - t_act) is awarded only for the shortest route, EXPLORE on is worth +67 points. If it's awarded for any successful run, it's worth only +5, and at 10% noise it's a wash. Menu item 3 and the EXPLORE 0/1 setting are untouched.
+
+Two things to do on the track before trusting it
+menu → TEST, measure the creep distance, put it in CREEP mm (ships at 82). All odometry scales from this one number, and score falls steeply with odometry error — 409 at 0% noise down to 327 at 15%. This is your single biggest lever.
+KP/KD ship at 3.0 / 60, not 5.0 / 100. At 2.4× the speed the old gains will weave. Raise KP until it just weaves on a straight, back off 25%, then raise KD until it damps.
+Flash and RAM
+
+I have no AVR toolchain here, so I cannot give you byte counts — I won't pretend otherwise. What I did do: syntax-checked the whole sketch against Arduino/U8glib stubs (clean, no warnings). Code growth over v3 is ~300 bytes plus comments, so if v3 fit, v4 fits. RAM is the tighter constraint — globals ≈ 1.13 KB of 2 KB, with a ~370-byte stack peak inside planShortest. So I added a free-SRAM readout to the SENSOR VIEW screen: check it right after a dry run on a complex track. If it drops under ~250 bytes, lower MAX_NODES from 36 to 32 (the done_t typedef already handles that automatically).
+
+EE_CFG_MAGIC is bumped to 0xC4 so your saved v3 settings can't silently override the new defaults on first boot.
