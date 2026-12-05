@@ -1,0 +1,1504 @@
+/*
+  ============================================================================
+  MESHMERIZE v2 - Techfest 2026-27, IIT Bombay      Arduino Nano (ATmega328P)
+  Team: RoboTech Innovator          14-channel LFR (CD74HC4067 mux -> A7)
+  ============================================================================
+  NO gyro, NO encoders.  Sensors, heading bookkeeping and drive-time odometry.
+  Display : SSD1306 128x64 OLED (U8glib 1.x).  Line colour: auto (white or black).
+
+  WHAT IS NEW IN v2
+   * SETTINGS menu: ~27 parameters (KP, KD, every speed, U-turn speed, timings,
+     planner weights ...) editable on the robot with the 3 buttons, saved to
+     EEPROM, restored at boot.  Defaults: KP=5.0  KD=100  U-turn PWM=140.
+   * PLANNER = 1 (default): junction GRAPH (<=28 nodes) + frontier exploration
+     in the dry run + Dijkstra (turn-cost aware, BOOST aware) for the actual run.
+     PLANNER = 0 : old left-hand-rule + 'B' turn-string compression.
+   * Junction U-turn (sensor-locked, skips side lines) for backtracking.
+
+  HOW A JUNCTION IS RECOGNISED WITHOUT ENCODERS (planner 1)
+   * absolute heading is exact (every 90 deg turn is known);
+   * distance between nodes = drive time x PWM (dead reckoning, 1 unit ~ 2048 PWM*ms);
+   * a KNOWN edge always arrives at the known node (identity from the graph, and
+     position is re-anchored there, so drift never accumulates on known paths);
+   * a NEW edge is merged with an old junction only if ALL hold: same absolute
+     exit pattern, that node's matching exit still unexplored, and dead-reckoned
+     position within MERGE_BASE + MERGE_PCT% of the distance walked since the
+     last anchor.  Several candidates => 'ambiguous' flag; any inconsistency =>
+     'graphBad' and the bot falls back to the raw physical route.
+
+  STATE MACHINE
+    IDLE -> CALIBRATE | DRY_RUN | ACTUAL_RUN | SENSOR_VIEW | SETTINGS | TEST
+    run  : FOLLOW -> (void) dead-end U-turn / (END) LED+stop / (node) creep,
+           latch exits, decide, sensor-locked pivot, cooldown -> FOLLOW
+
+  BUTTONS : UP(A2) boost toggle / value+     DOWN(A1) next item / value-
+            SELECT(A0) go / lock / next      SELECT hold = save&exit / abort run
+  ============================================================================
+*/
+
+#include "U8glib.h"
+#include <EEPROM.h>
+#include <avr/pgmspace.h>
+#include <string.h>
+
+U8GLIB_SSD1306_128X64 u8g(U8G_I2C_OPT_DEV_0 | U8G_I2C_OPT_NO_ACK | U8G_I2C_OPT_FAST);
+
+// ============================================================================
+// 1. PINS (unchanged from your board) + NEW red END LED
+// ============================================================================
+#define right_motor_forward   10
+#define right_motor_backward  11
+#define left_motor_forward     3
+#define left_motor_backward    9
+#define right_motor_speed      6
+#define left_motor_speed       5
+#define BUTTON_UP_PIN         A2
+#define BUTTON_SELECT_PIN     A0
+#define BUTTON_DOWN_PIN       A1
+#define S0   4
+#define S1   7
+#define S2   8
+#define S3  12
+#define SIG_PIN A7
+#define led 13
+#define END_LED_PIN 2          // D2 -> 220..330R -> red LED -> GND  (A3 is also free)
+
+// ============================================================================
+// 2. COMPILE-TIME CONSTANTS  (everything speed/PID/timing related that matters
+//    on the track is in the runtime SETTINGS table below instead)
+// ============================================================================
+#define N_SENS             14
+#define MUX_SETTLE_US      20      // same settle time as the carrier-board demo
+#define ADC_PRESCALER_BITS 0x05       // /32. Use 0x07 (/128) if noisy.
+#define FORCE_POLARITY     (-1)       // -1 auto (white-on-black AND black-on-white), 1/0 force
+#define CAL_WINDOW_MS      60000UL
+#define CAL_SAMPLES        32
+#define CAL_SWEEP_AVG       4      // readings averaged per sweep sample (keeps noise out of min/max)
+#define CAL_MIN_SPAN       100
+#define CAL_MIN_GOOD       12
+#define ACTIVE_NORM        128
+#define WING_ACTIVE_NORM   100
+#define NOISE_NORM         56
+#define HYST_NORM          30      // an active sensor stays active until it falls this far below its threshold
+#define STALE_US         8000UL    // sensor history older than this is discarded (after blocking delays)
+
+// lateral sensor position, centre pitch = 10 units (derived from your photo)
+const int16_t SENSOR_POS[N_SENS] PROGMEM = {
+  -68, -61, -50,  -35, -25, -15, -5, 5, 15, 25, 35,  50, 61, 68
+};
+
+#define MASK_PEAK_L   0x0001u
+#define MASK_EDGE_L   0x0006u
+#define MASK_CENTER   0x07F8u
+#define MASK_EDGE_R   0x1800u
+#define MASK_PEAK_R   0x2000u
+#define MASK_WING_L   0x0007u
+#define MASK_WING_R   0x3800u
+#define MASK_OUTER    0x3807u
+#define MASK_CORE     0x01E0u
+
+#define CONTROL_PERIOD_US  2000UL
+#define BOOST_THICK_MAX_X10 13
+#define BOOST_CUT_MIN_DROP 40
+#define BOOST_CUT_BRAKE_MS 10
+#define ENDBOX_RATIO_X10   20
+#define END_EXTRA_MS      300
+#define END_BACKOUT_MARGIN_MS 60      // extra reverse after the array is clear of the END box
+#define NODE_BRAKE_REV_MS   8
+#define NODE_BRAKE_HOLD_MS 40
+#define NODE_SETTLE_MS     15
+#define REARM_QUIET_MS     20
+#define VOID_CONFIRM_MS    25
+#define GAP_PROBE_MS       60
+#define BRAKE_REV_MS       10
+#define BRAKE_HOLD_MS      40
+#define BRAKE_REV_PWM     120
+#define PIVOT_LEAVE_MAX_MS  600
+#define PIVOT_TIMEOUT_MS   2600
+#define PIVOT_STABLE_SAMPLES  2
+#define PIVOT_SETTLE_MS     30
+#define PIVOT_SLOW_PWM      70
+#define PIVOT_BRAKE_PWM     90
+#define PIVOT_RECOVER_MS   350
+#define PIVOT_ALIGN_MS     450          // max slow finish of an any-line U-turn
+#define LOOP_MIN_PERIOD     4
+#define LOOP_MAX_PERIOD    10
+#define RAW_MAX            64
+#define EE_PATH_MAX        64
+#define DRY_TIME_LIMIT_MS  180000UL
+#define ACT_TIME_LIMIT_MS  150000UL
+#define START_DELAY_MS      1500
+#define ABORT_HOLD_MS        400
+#define DISPLAY_PERIOD_MS    200
+#define SAVE_HOLD_MS         800
+
+// ---- junction graph
+#define MAX_NODES   36          // v3: 28 was not enough for a fully explored arena
+#if MAX_NODES > 32                 // v3: the visited-set bitmask must be wider than 32 bits
+typedef uint64_t done_t;
+#else
+typedef uint32_t done_t;
+#endif
+#define MM_PER_UNIT  4                // graph distances are in 4 mm units (scaled from the measured creep distance)
+#define NODE_PASS_COST 6              // planner: cost of passing a junction
+#define PLAN_MAX    48
+#define K_JUNC 0
+#define K_START 1
+#define K_DEAD 2
+#define K_END 3
+
+// ---- EEPROM map
+#define EE_CAL_ADDR    0
+#define EE_PATH_ADDR  64
+#define EE_CFG_ADDR  200
+#define EE_CAL_MAGIC  0xA7
+#define EE_PATH_MAGIC 0x5C
+#define EE_CFG_MAGIC  0xC3
+
+// ============================================================================
+// 3. RUNTIME SETTINGS TABLE  (edit on the robot: menu -> SETTINGS)
+// ============================================================================
+enum CfgIdx : uint8_t {
+  P_KP10, P_KD, P_DRY_SPD, P_ACT_SPD, P_BOOST_SPD, P_APPR_SPD, P_CREEP_PWM,
+  P_TURN_PWM, P_UTURN_PWM, P_MAX_REV, P_ACCEL, P_NODE_CREEP, P_END_CONF,
+  P_COOLDOWN, P_BOOST_ERR, P_BOOST_ARM, P_WIDE_X10, P_PIVBRK, P_PLANNER,
+  P_PRIO, P_TURN_COST, P_BOOST_COST, P_MERGE_BASE, P_MERGE_PCT, P_BOOST_DRY,
+  P_RUN_DISP, P_UTURN_DIR, P_DEADB, P_EXPLORE, P_EXPLORE_S, P_CREEP_MM, P_CAL_AUTO, N_CFG
+};
+//                                   KP10 KD   DRY  ACT  BST APPR CRP TURN UTRN REV ACC NCRP ENDC COOL BERR BARM WIDE PBRK PLAN PRIO TCST BCST MBAS MPCT BDRY RDSP UDIR
+// v3 defaults: faster node handling, exploration ON.  CREEP mm MUST be re-measured with
+// menu > TEST after changing CREEP pwm / NODE creep - the odometry scale is derived from it.
+const int16_t  CFG_DEF[N_CFG]  PROGMEM = { 50, 100, 140, 140, 190, 80, 130, 160, 180, 80, 2, 210, 150, 80, 15, 120, 15, 14, 1, 0, 40, 65, 30, 6, 0, 0, 1, 25, 1, 140, 95, 0 };
+const int16_t  CFG_MIN[N_CFG]  PROGMEM = { 0, 0, 30, 30, 30, 30, 30, 40, 40, 0, 1, 60, 60, 20, 3, 0, 11, 0, 0, 0, 0, 20, 5, 0, 0, 0, 0, 0, 0, 10, 20, 0 };
+const int16_t  CFG_MAX[N_CFG]  PROGMEM = { 300, 600, 255, 255, 255, 200, 150, 255, 255, 150, 20, 600, 500, 400, 60, 600, 30, 60, 1, 1, 300, 100, 120, 60, 1, 1, 1, 100, 1, 170, 250, 1 };
+const uint8_t  CFG_STEP[N_CFG] PROGMEM = { 1, 5, 5, 5, 5, 5, 5, 5, 5, 5, 1, 10, 10, 10, 1, 10, 1, 1, 1, 1, 5, 5, 5, 1, 1, 1, 1, 5, 1, 10, 1, 1 };
+const char CFG_NAME[N_CFG][14] PROGMEM = {
+  "KP x0.1", "KD", "DRY speed", "ACT speed", "BOOST spd", "APPROACH", "CREEP pwm",
+  "TURN pwm", "UTURN pwm", "MAX reverse", "ACCEL/cyc", "NODE creep", "END conf ms",
+  "COOLDOWN", "BOOST err", "BOOST arm", "WIDE x10", "PIVOT brk", "PLANNER 0/1",
+  "PRIO 0=L 1=R", "TURN cost", "BOOST cost%", "MERGE base mm", "MERGE pct", "BOOST dry",
+  "RUN display", "UTURN 0=L1=R", "DEADBAND", "EXPLORE 0/1", "EXPLORE sec", "CREEP mm", "CAL auto 0/1"
+};
+int16_t cfg[N_CFG];
+
+// ============================================================================
+// types
+// ============================================================================
+enum State : uint8_t { STATE_IDLE, STATE_CALIBRATE, STATE_DRY_RUN, STATE_ACTUAL_RUN,
+                       STATE_FINISHED, STATE_SENSOR_VIEW, STATE_SETTINGS, STATE_TEST };
+enum Screen : uint8_t { SCR_MENU, SCR_CAL1, SCR_CAL2, SCR_RUN, SCR_DONE, SCR_VIEW, SCR_MSG, SCR_SET };
+enum MsgId : uint8_t { MSG_NONE, MSG_CAL_OK, MSG_CAL_BAD, MSG_CAL_CANCEL, MSG_NO_CAL,
+                       MSG_NO_PATH, MSG_TURN_FAIL, MSG_ABORT, MSG_STARTING, MSG_SAVED };
+enum RunResult : uint8_t { RES_END, RES_ABORT, RES_FAIL };
+
+struct Exits { bool L, S, R, endBox; };
+struct CalData { uint8_t magic, whiteHigh, refWidth, boost; uint16_t minV[N_SENS]; uint16_t maxV[N_SENS]; };
+struct PathData { uint8_t magic, len; char p[EE_PATH_MAX]; };
+struct CfgData { uint8_t magic, n; int16_t v[N_CFG]; };
+
+struct GNode {                 // 15 bytes
+  int16_t x, y;                // dead-reckoned position (units)
+  uint8_t mask;                // bits0..3 = exits present (abs N,E,S,W), bits4..5 = kind
+  uint8_t bk;                  // 4 x 2 bit: exit dir used on the TARGET side of each edge
+  uint8_t cr;                  // 4 x 2 bit: corners along each edge (saturating at 3)
+  int8_t  to[4];               // target node; -1 unexplored; -2 no exit
+  uint8_t len[4];              // edge length (units)
+};
+
+// ============================================================================
+// globals
+// ============================================================================
+uint16_t rawV[N_SENS];
+uint8_t  norm[N_SENS];
+uint8_t  actThr[N_SENS];
+uint16_t minV[N_SENS], maxV[N_SENS], baseV[N_SENS], scl[N_SENS];
+uint16_t goodMask = 0;
+bool     whiteHigh = true;           // = "line reads HIGH adc"
+uint8_t  refWidth = 3;
+uint8_t  goodCnt = 0, endMinActive = 12;
+bool     calValid = false;
+uint16_t actMask = 0;                  // clean mask: median-filtered, hysteresis, isolated pixels removed
+uint16_t actMaskRaw = 0;               // hysteresis state before isolated-pixel removal
+uint8_t  nH1[N_SENS], nH2[N_SENS];     // last two normalised readings (median-of-3 in time)
+uint32_t lastReadUs = 0;
+uint8_t  actCnt = 0, ctrCnt = 0, noiseCnt = 0;
+
+State    state = STATE_IDLE;
+Screen   scr = SCR_MENU;
+MsgId    msgId = MSG_NONE;
+uint8_t  menuItem = 0;
+#define  MENU_ITEMS 7
+uint8_t  cfgSel = 0;
+bool     setIgnoreSel = false;        // ignore the SELECT press that opened SETTINGS until it is released
+bool     boostMode = false;
+bool     endLedOn = false;
+bool     btnPrev[3] = {false, false, false};
+uint32_t btnT[3] = {0, 0, 0};
+bool     rpOn[3] = {false, false, false};
+uint32_t rpT[3] = {0, 0, 0}, rpLast[3] = {0, 0, 0};
+bool     dispPaging = false;
+uint32_t dispLast = 0;
+uint16_t calBits = 0;
+uint8_t  calLive = 0, calGoodLive = 0;
+uint16_t calSecLeft = 60;
+
+bool     isDry = true;
+uint8_t  junctionCount = 0;
+uint16_t nodeCount = 0;
+bool     mismatchFlag = false;
+uint32_t runStartMs = 0, runFinalMs = 0;
+char     path[RAW_MAX];
+uint8_t  pathLen = 0;
+char     pathKind = '-';             // C = compressed turn-string, G = graph plan, R = raw route
+uint8_t  replayIdx = 0;
+uint8_t  pathLenAtEnd = 0;           // v3: length of the route that actually reached END
+bool     escapeFlag = false;
+char     forbidTok = 0;
+bool     rawOverflow = false;
+bool     nodeArmed = true, quietFlag = false;
+uint32_t quietSince = 0, rearmAt = 0;
+int16_t  prevErr = 0;
+int16_t  curSpeed = 80;
+uint32_t cleanSince = 0;
+
+// ---- graph state (planner 1)
+GNode    g[MAX_NODES];
+uint8_t  nNodes = 0;
+bool     graphBad = false, graphAmbig = false;
+bool     armNow = false;               // detector stays live right after the END back-out turn
+bool     exploreMore = false;          // opt-in: keep exploring useful frontiers after first END contact
+int8_t   endNode = -1;
+uint8_t  graphWhy = 0;                 // 1 exit-mask mismatch, 2 back-dir mismatch, 3 node overflow
+uint8_t  gHead = 0;
+int16_t  gX = 0, gY = 0;
+uint32_t legAcc = 0;
+uint32_t accScale = 130;               // 4mm-units per (PWM*ms) in Q16, from CREEP mm / (creep speed * NODE creep)
+uint16_t pendLen = 0;
+int8_t   pendFrom = 0, curNode = 0;
+uint8_t  pendDir = 0, pendCorners = 0;
+const int8_t DXd[4] = {0, 1, 0, -1};
+const int8_t DYd[4] = {1, 0, -1, 0};
+
+// ============================================================================
+// 4. HELPERS
+// ============================================================================
+static inline uint8_t popcount16(uint16_t v) { uint8_t c = 0; while (v) { v &= (v - 1); c++; } return c; }
+
+void selectChannel(uint8_t ch) {
+  digitalWrite(S0, bitRead(ch, 0)); digitalWrite(S1, bitRead(ch, 1));
+  digitalWrite(S2, bitRead(ch, 2)); digitalWrite(S3, bitRead(ch, 3));
+}
+void setEndLed(bool on) {
+  endLedOn = on;
+  digitalWrite(END_LED_PIN, on ? HIGH : LOW);
+  digitalWrite(led, on ? HIGH : LOW);
+}
+static inline uint8_t btnId(uint8_t pin) { return (pin == BUTTON_UP_PIN) ? 0 : (pin == BUTTON_SELECT_PIN) ? 1 : 2; }
+bool pressedEdge(uint8_t pin) {
+  uint8_t id = btnId(pin);
+  bool down = (digitalRead(pin) == LOW);
+  uint32_t now = millis();
+  if (down && !btnPrev[id] && (now - btnT[id] > 40)) { btnPrev[id] = true; btnT[id] = now; return true; }
+  if (!down && btnPrev[id] && (now - btnT[id] > 40)) { btnPrev[id] = false; btnT[id] = now; }
+  return false;
+}
+bool repeatPress(uint8_t pin) {            // press + auto-repeat while held (settings edit)
+  uint8_t id = btnId(pin);
+  bool down = (digitalRead(pin) == LOW);
+  uint32_t now = millis();
+  if (down) {
+    if (!rpOn[id]) { rpOn[id] = true; rpT[id] = now; rpLast[id] = now; return true; }
+    if (now - rpT[id] > 450 && now - rpLast[id] > 90) { rpLast[id] = now; return true; }
+  } else rpOn[id] = false;
+  return false;
+}
+bool abortHeld() {
+  static uint32_t t0 = 0;
+  if (digitalRead(BUTTON_SELECT_PIN) == LOW) {
+    if (t0 == 0) t0 = millis() | 1;
+    else if (millis() - t0 > ABORT_HOLD_MS) { t0 = 0; return true; }
+  } else t0 = 0;
+  return false;
+}
+
+// ---- settings
+void resetCfg() { for (uint8_t i = 0; i < N_CFG; i++) cfg[i] = (int16_t)pgm_read_word(&CFG_DEF[i]); }
+void saveCfg() {
+  CfgData cd; cd.magic = EE_CFG_MAGIC; cd.n = N_CFG;
+  for (uint8_t i = 0; i < N_CFG; i++) cd.v[i] = cfg[i];
+  EEPROM.put(EE_CFG_ADDR, cd);
+}
+void loadCfg() {
+  CfgData cd; EEPROM.get(EE_CFG_ADDR, cd);
+  resetCfg();
+  if (cd.magic == EE_CFG_MAGIC && cd.n == N_CFG) {
+    for (uint8_t i = 0; i < N_CFG; i++) {
+      int16_t lo = (int16_t)pgm_read_word(&CFG_MIN[i]), hi = (int16_t)pgm_read_word(&CFG_MAX[i]);
+      int16_t v = cd.v[i];
+      cfg[i] = (v < lo) ? lo : (v > hi) ? hi : v;
+    }
+  }
+}
+
+// ============================================================================
+// 5. MOTORS
+// ============================================================================
+static void driveOne(uint8_t fwd, uint8_t bwd, uint8_t pwm, int16_t v) {
+  if (v > 0)      { digitalWrite(fwd, HIGH); digitalWrite(bwd, LOW); }
+  else if (v < 0) { digitalWrite(fwd, LOW);  digitalWrite(bwd, HIGH); v = -v; }
+  else            { digitalWrite(fwd, LOW);  digitalWrite(bwd, LOW); }
+  if (v > 255) v = 255;
+  analogWrite(pwm, v);
+}
+void setMotors(int16_t l, int16_t r) {
+  driveOne(left_motor_forward,  left_motor_backward,  left_motor_speed,  l);
+  driveOne(right_motor_forward, right_motor_backward, right_motor_speed, r);
+}
+void motorsStop() { setMotors(0, 0); }
+void motorsShortBrake() {
+  digitalWrite(left_motor_forward, HIGH);  digitalWrite(left_motor_backward, HIGH);
+  digitalWrite(right_motor_forward, HIGH); digitalWrite(right_motor_backward, HIGH);
+  analogWrite(left_motor_speed, 255);      analogWrite(right_motor_speed, 255);
+}
+void brakeStop(uint8_t revMs, uint8_t holdMs) {
+  if (revMs) { setMotors(-BRAKE_REV_PWM, -BRAKE_REV_PWM); delay(revMs); }
+  motorsShortBrake(); delay(holdMs); motorsStop();
+}
+
+// ============================================================================
+// 6. SENSING
+// ============================================================================
+void computeScales() {
+  goodMask = 0;
+  for (uint8_t i = 0; i < N_SENS; i++) {
+    uint16_t span = (maxV[i] > minV[i]) ? (maxV[i] - minV[i]) : 0;
+    if (span >= CAL_MIN_SPAN) { goodMask |= (1u << i); scl[i] = (uint16_t)(65280UL / span); }
+    else scl[i] = 0;
+    actThr[i] = (i <= 2 || i >= 11) ? WING_ACTIVE_NORM : ACTIVE_NORM;
+  }
+  goodCnt = popcount16(goodMask);
+  int8_t e = (int8_t)goodCnt - 1;
+  if (e < 8) e = 8;
+  if (e > 13) e = 13;
+  endMinActive = (uint8_t)e;
+}
+uint8_t normOf(uint8_t i, uint16_t v) {
+  if (!(goodMask & (1u << i))) return 0;
+  uint16_t d;
+  if (whiteHigh) d = (v > minV[i]) ? (v - minV[i]) : 0;
+  else           d = (maxV[i] > v) ? (maxV[i] - v) : 0;
+  uint32_t n = ((uint32_t)d * scl[i]) >> 8;
+  return (n > 255) ? 255 : (uint8_t)n;
+}
+void readRawAll() {
+  for (uint8_t i = 0; i < N_SENS; i++) {
+    selectChannel(i); delayMicroseconds(MUX_SETTLE_US); rawV[i] = analogRead(SIG_PIN);
+  }
+}
+static inline uint8_t med3(uint8_t a, uint8_t b, uint8_t c) {
+  if (a > b) { uint8_t t = a; a = b; b = t; }
+  if (b > c) b = c;
+  return (a > b) ? a : b;
+}
+// Sensor pipeline:  raw -> per-sensor normalise -> median-of-3 in time (kills 1-2 cycle spikes/dropouts)
+//                   -> hysteresis (no chatter at line edges) -> isolated-pixel removal (a real 30 mm line always
+//                   lights >= 2 neighbouring sensors, a spike lights one).
+void readSensors() {
+  bool stale = (uint32_t)(micros() - lastReadUs) > STALE_US;
+  uint16_t m = 0;
+  for (uint8_t i = 0; i < N_SENS; i++) {
+    selectChannel(i); delayMicroseconds(MUX_SETTLE_US);
+    rawV[i] = analogRead(SIG_PIN);
+    uint8_t n = normOf(i, rawV[i]);
+    if (stale) { nH1[i] = n; nH2[i] = n; }
+    uint8_t f = med3(n, nH1[i], nH2[i]);
+    nH2[i] = nH1[i]; nH1[i] = n;
+    norm[i] = f;
+    uint8_t thr = actThr[i];
+    bool on = (actMaskRaw & (1u << i)) ? (f + HYST_NORM >= thr) : (f >= thr);
+    if (on) m |= (1u << i);
+  }
+  actMaskRaw = m;
+  uint16_t c = m;
+  uint16_t sig = 0;
+  for (uint8_t i = 0; i < N_SENS; i++) if (norm[i] >= NOISE_NORM) sig |= (1u << i);
+  uint16_t sigC = sig;
+  if (refWidth >= 2) {                                   // narrower than 2 sensors -> do not despeckle
+    for (uint8_t i = 0; i < N_SENS; i++) {
+      uint16_t nb = ((i > 0) ? (1u << (i - 1)) : 0) | ((i < N_SENS - 1) ? (1u << (i + 1)) : 0);
+      if ((m & (1u << i)) && !(m & nb)) c &= ~(1u << i);
+      if ((sig & (1u << i)) && !(sig & nb)) sigC &= ~(1u << i);
+    }
+  }
+  actMask = c; actCnt = popcount16(c); ctrCnt = popcount16(c & MASK_CENTER); noiseCnt = popcount16(sigC);
+  lastReadUs = micros();
+}
+static inline uint16_t thick10(uint8_t cnt) { return (uint16_t)cnt * 10u / (refWidth ? refWidth : 1); }
+bool isEndWide() {
+  return (actCnt >= endMinActive) && ((uint16_t)actCnt * 10u >= (uint16_t)refWidth * ENDBOX_RATIO_X10);
+}
+int16_t linePosition() {
+  int32_t num = 0; uint16_t den = 0;
+  for (uint8_t i = 3; i <= 10; i++) {
+    uint8_t w = (norm[i] >= NOISE_NORM) ? norm[i] : 0;
+    num += (int32_t)w * (int16_t)pgm_read_word(&SENSOR_POS[i]); den += w;
+  }
+  if (den < 60) {
+    num = 0; den = 0;
+    for (uint8_t i = 0; i < N_SENS; i++) {
+      uint8_t w = (norm[i] >= NOISE_NORM) ? norm[i] : 0;
+      num += (int32_t)w * (int16_t)pgm_read_word(&SENSOR_POS[i]); den += w;
+    }
+  }
+  if (den == 0) return 0;
+  return (int16_t)(num / (int32_t)den);
+}
+
+// ============================================================================
+// 7. EEPROM
+// ============================================================================
+void loadCalibration() {
+  CalData cd; EEPROM.get(EE_CAL_ADDR, cd);
+  if (cd.magic == EE_CAL_MAGIC) {
+    whiteHigh = cd.whiteHigh; refWidth = cd.refWidth; boostMode = cd.boost ? true : false;
+    for (uint8_t i = 0; i < N_SENS; i++) { minV[i] = cd.minV[i]; maxV[i] = cd.maxV[i]; }
+    computeScales();
+    calValid = (goodCnt >= CAL_MIN_GOOD) && refWidth >= 1 && refWidth <= 8;
+  } else {
+    whiteHigh = true; refWidth = 3; calValid = false;
+    for (uint8_t i = 0; i < N_SENS; i++) { minV[i] = 0; maxV[i] = 1023; }
+    computeScales();
+  }
+}
+void saveCalibration() {
+  CalData cd; cd.magic = EE_CAL_MAGIC; cd.whiteHigh = whiteHigh; cd.refWidth = refWidth; cd.boost = boostMode;
+  for (uint8_t i = 0; i < N_SENS; i++) { cd.minV[i] = minV[i]; cd.maxV[i] = maxV[i]; }
+  EEPROM.put(EE_CAL_ADDR, cd);
+}
+void saveBoost() { EEPROM.update(EE_CAL_ADDR + 3, boostMode ? 1 : 0); }
+void savePath() {
+  PathData pd; uint8_t n = (pathLen > EE_PATH_MAX) ? EE_PATH_MAX : pathLen;
+  pd.magic = EE_PATH_MAGIC; pd.len = n;
+  for (uint8_t i = 0; i < EE_PATH_MAX; i++) pd.p[i] = (i < n) ? path[i] : 0;
+  EEPROM.put(EE_PATH_ADDR, pd);
+}
+void loadPath() {
+  PathData pd; EEPROM.get(EE_PATH_ADDR, pd);
+  pathLen = 0;
+  if (pd.magic == EE_PATH_MAGIC && pd.len <= EE_PATH_MAX) {
+    for (uint8_t i = 0; i < pd.len; i++) path[i] = pd.p[i];
+    pathLen = pd.len; pathKind = 'E';
+  }
+}
+
+// ============================================================================
+// 8. DISPLAY
+// ============================================================================
+#define TXT(x, y, s)  u8g.drawStrP((x), (y), U8G_PSTR(s))
+static void num(uint8_t x, uint8_t y, long v) { u8g.setPrintPos(x, y); u8g.print(v); }
+static void bitsStr(char *b, uint16_t m) {
+  for (uint8_t i = 0; i < N_SENS; i++) b[i] = (m & (1u << i)) ? '1' : '0';
+  b[N_SENS] = 0;
+}
+static void drawMenu() {
+  u8g.setFont(u8g_font_6x10);
+  TXT(0, 10, "RoboTech Innovator");
+  u8g.setFont(u8g_font_6x10);
+  switch (menuItem) {
+    case 0: TXT(4, 28, ">CALIBRATE");   break;
+    case 1: TXT(4, 28, ">DRY RUN");     break;
+    case 2: TXT(4, 28, ">ACTUAL RUN");  break;
+    case 3: if (cfg[P_EXPLORE]) { TXT(4, 28, ">EXPLORE: ON"); } else { TXT(4, 28, ">EXPLORE: OFF"); } break;
+    case 4: TXT(4, 28, ">SENSOR VIEW"); break;
+    case 5: TXT(4, 28, ">SETTINGS");    break;
+    default: TXT(4, 28, ">TEST LED/CREEP"); break;
+  }
+  u8g.setFont(u8g_font_6x10);
+  if (boostMode) { TXT(0, 40, "BOOST ON"); } else { TXT(0, 40, "BOOST OFF"); }
+  if (cfg[P_EXPLORE]) { TXT(66, 40, "EXPL ON"); } else { TXT(66, 40, "EXPL OFF"); }
+  if (calValid) { TXT(0, 51, "REF:"); num(24, 51, refWidth); } else { TXT(0, 51, "CAL??"); }
+  TXT(48, 51, "PATH:"); num(78, 51, pathLen);
+  u8g.setPrintPos(108, 51); u8g.print(pathKind);
+  TXT(0, 62, "U:boost D:next S:go");
+}
+static void drawCal1() {
+  char b[N_SENS + 1];
+  u8g.setFont(u8g_font_6x10);
+  TXT(0, 10, "CAL 1/2 STRAIGHT");
+  num(104, 10, calSecLeft); TXT(116, 10, "s");
+  TXT(0, 22, "Active:"); num(48, 22, calLive);
+  bitsStr(b, calBits); u8g.drawStr(0, 34, b);
+  TXT(0, 46, "Centre bot on line");
+  TXT(0, 58, "SEL=capture DN=exit");
+}
+static void drawCal2() {
+  u8g.setFont(u8g_font_6x10);
+  TXT(0, 9, "CAL 2/2 SWEEP L/R");
+  num(104, 9, calSecLeft); TXT(116, 9, "s");
+  for (uint8_t i = 0; i < N_SENS; i++) {
+    uint16_t span = (maxV[i] > minV[i]) ? (maxV[i] - minV[i]) : 0;
+    uint16_t h = span / 20; if (h > 34) h = 34;
+    uint8_t x = i * 9;
+    if (span >= CAL_MIN_SPAN) u8g.drawBox(x, 48 - h, 7, h > 0 ? h : 1);
+    else u8g.drawFrame(x, 46, 7, 2);
+  }
+  TXT(0, 62, "Good:"); num(32, 62, calGoodLive); TXT(46, 62, "/14 SEL=lock");
+}
+static void drawRun() {
+  char b[N_SENS + 1];
+  u8g.setFont(u8g_font_6x10);
+  if (isDry) { TXT(0, 9, "DRY"); } else { TXT(0, 9, "ACT"); }
+  if (boostMode) { TXT(40, 9, "BOOST ON"); } else { TXT(40, 9, "BOOST OFF"); }
+  TXT(0, 21, "J:"); num(12, 21, junctionCount);
+  TXT(42, 21, "G:"); num(54, 21, nNodes);
+  uint32_t el = millis() - runStartMs;
+  uint32_t lim = isDry ? DRY_TIME_LIMIT_MS : ACT_TIME_LIMIT_MS;
+  TXT(84, 21, "L:"); num(96, 21, (el >= lim) ? 0 : (long)((lim - el) / 1000UL));
+  TXT(0, 33, "REF:"); num(24, 33, refWidth);
+  TXT(48, 33, "ACT:"); num(72, 33, actCnt);
+  if (mismatchFlag) { TXT(96, 33, "MISM"); }
+  bitsStr(b, actMask); u8g.drawStr(0, 46, b);
+  if (endLedOn) { TXT(0, 60, "END: REACHED  LED ON"); } else { TXT(0, 60, "END: --"); }
+}
+static void drawDone() {
+  u8g.setFont(u8g_font_6x10);
+  TXT(4, 14, "END REACHED!");
+  u8g.setFont(u8g_font_6x10);
+  TXT(0, 27, "RED LED ON  t="); num(86, 27, (long)(runFinalMs / 1000UL)); TXT(104, 27, "s");
+  if (isDry) { TXT(0, 39, "DRY DONE path:"); } else { TXT(0, 39, "ACT DONE path:"); }
+  num(88, 39, pathLen); u8g.setPrintPos(106, 39); u8g.print(pathKind);
+  char b[22]; uint8_t n = (pathLen > 20) ? 20 : pathLen;
+  for (uint8_t i = 0; i < n; i++) b[i] = path[i];
+  b[n] = 0; u8g.drawStr(0, 51, b);
+  TXT(0, 62, "SEL = menu");
+}
+static void drawView() {
+  char b[N_SENS + 1];
+  u8g.setFont(u8g_font_6x10);
+  TXT(0, 10, "SENSOR VIEW");
+  bitsStr(b, actMask); u8g.setFont(u8g_font_6x10); u8g.drawStr(0, 28, b);
+  u8g.setFont(u8g_font_6x10);
+  TXT(0, 40, "Act:"); num(30, 40, actCnt); TXT(54, 40, "Ctr:"); num(84, 40, ctrCnt);
+  TXT(0, 51, "REF:"); num(30, 51, refWidth); TXT(54, 51, "Good:"); num(90, 51, goodCnt);
+  TXT(0, 62, "SEL/DN = exit");
+}
+static void drawSet() {
+  char nm[14];
+  strcpy_P(nm, CFG_NAME[cfgSel]);
+  u8g.setFont(u8g_font_6x10);
+  TXT(0, 9, "SETTINGS"); num(70, 9, cfgSel + 1); TXT(88, 9, "/"); num(96, 9, N_CFG);
+  u8g.setFont(u8g_font_6x10);
+  u8g.drawStr(0, 28, nm);
+  num(0, 50, cfg[cfgSel]);
+  u8g.setFont(u8g_font_6x10);
+  TXT(0, 62, "U+ D- S=next hold=save");
+}
+static void drawMsg() {
+  u8g.setFont(u8g_font_6x10);
+  switch (msgId) {
+    case MSG_CAL_OK:     TXT(8, 28, "CAL LOCKED"); u8g.setFont(u8g_font_6x10); TXT(8, 44, "Saved to EEPROM"); break;
+    case MSG_CAL_BAD:    TXT(8, 28, "CAL BAD!");   u8g.setFont(u8g_font_6x10); TXT(8, 44, "Check sensors/line"); break;
+    case MSG_CAL_CANCEL: TXT(8, 28, "CAL CANCEL"); u8g.setFont(u8g_font_6x10); TXT(8, 44, "Old data restored"); break;
+    case MSG_NO_CAL:     TXT(8, 28, "CALIBRATE!"); u8g.setFont(u8g_font_6x10); TXT(8, 44, "No valid calibration"); break;
+    case MSG_NO_PATH:    TXT(8, 28, "NO PATH");    u8g.setFont(u8g_font_6x10); TXT(8, 44, "Do a DRY RUN first"); break;
+    case MSG_TURN_FAIL:  TXT(8, 28, "TURN FAIL");  u8g.setFont(u8g_font_6x10); TXT(8, 44, "Line not re-acquired"); break;
+    case MSG_ABORT:      TXT(8, 28, "ABORTED");    break;
+    case MSG_SAVED:      TXT(8, 28, "SAVED");      break;
+    case MSG_STARTING:   TXT(8, 28, "STARTING..."); u8g.setFont(u8g_font_6x10); TXT(8, 44, "Hands off the bot"); break;
+    default: break;
+  }
+}
+void drawScreen() {
+  switch (scr) {
+    case SCR_MENU: drawMenu(); break;
+    case SCR_CAL1: drawCal1(); break;
+    case SCR_CAL2: drawCal2(); break;
+    case SCR_RUN:  drawRun();  break;
+    case SCR_DONE: drawDone(); break;
+    case SCR_VIEW: drawView(); break;
+    case SCR_MSG:  drawMsg();  break;
+    case SCR_SET:  drawSet();  break;
+  }
+}
+void displayService() {
+  if (!dispPaging) {
+    if (millis() - dispLast < DISPLAY_PERIOD_MS) return;
+    dispLast = millis(); u8g.firstPage(); dispPaging = true;
+  }
+  drawScreen();
+  dispPaging = u8g.nextPage();
+}
+void displayBlocking() {
+  dispPaging = false; u8g.firstPage();
+  do { drawScreen(); } while (u8g.nextPage());
+  dispLast = millis();
+}
+void showMsg(MsgId id, uint16_t ms) { msgId = id; scr = SCR_MSG; displayBlocking(); delay(ms); }
+
+// ============================================================================
+// 9. TAHMID CALIBRATION
+// ============================================================================
+static bool polarityGuess() {
+  if (FORCE_POLARITY >= 0) return FORCE_POLARITY ? true : false;
+  uint16_t c = ((uint16_t)rawV[5] + rawV[6] + rawV[7] + rawV[8]) / 4;
+  uint16_t o = ((uint16_t)rawV[0] + rawV[1] + rawV[12] + rawV[13]) / 4;
+  return c >= o;                 // line reads higher than the background?
+}
+// one calibration sweep sample: average CAL_SWEEP_AVG reads, update per-sensor min/max
+static void calSweepSample() {
+  uint16_t acc[N_SENS];
+  for (uint8_t i = 0; i < N_SENS; i++) acc[i] = 0;
+  for (uint8_t k = 0; k < CAL_SWEEP_AVG; k++) { readRawAll(); for (uint8_t i = 0; i < N_SENS; i++) acc[i] += rawV[i]; }
+  calGoodLive = 0;
+  for (uint8_t i = 0; i < N_SENS; i++) {
+    rawV[i] = acc[i] / CAL_SWEEP_AVG;
+    if (rawV[i] < minV[i]) minV[i] = rawV[i];
+    if (rawV[i] > maxV[i]) maxV[i] = rawV[i];
+    if ((maxV[i] - minV[i]) >= CAL_MIN_SPAN) calGoodLive++;
+  }
+}
+static inline uint16_t absDiff(uint16_t a, uint16_t b) { return (a > b) ? (a - b) : (b - a); }
+// Optional automatic sweep (like the carrier-board demo, but sensor-driven): pivot LEFT until the left wing (sensor 0)
+// has crossed the line, RIGHT until the right wing (sensor 13) has, then back LEFT until the centre sees the line again.
+static void autoSweep() {
+  for (uint8_t phase = 0; phase < 3; phase++) {
+    int8_t dir = (phase == 1) ? 1 : -1;
+    uint8_t wing = (phase == 0) ? 0 : 13;
+    setMotors(dir * cfg[P_TURN_PWM], -dir * cfg[P_TURN_PWM]);
+    uint32_t t0 = millis(), tSeen = 0;
+    while (millis() - t0 < 3000) {
+      calSweepSample();
+      if (phase < 2) {
+        if (!tSeen && absDiff(rawV[wing], baseV[wing]) >= CAL_MIN_SPAN) tSeen = millis() | 1;
+        if (tSeen && millis() - tSeen > 120) break;                 // overshoot a little: the wing sees the full peak
+      } else {
+        if (absDiff(rawV[6], baseV[6]) < CAL_MIN_SPAN / 3 && absDiff(rawV[7], baseV[7]) < CAL_MIN_SPAN / 3) break;   // centred again
+      }
+      if (pressedEdge(BUTTON_DOWN_PIN)) { motorsStop(); return; }
+    }
+    motorsStop(); delay(120);
+  }
+}
+
+bool runTahmidCalibration() {
+  uint32_t t0 = millis(), tDraw = 0;
+  setEndLed(false);
+  scr = SCR_CAL1;
+  for (;;) {
+    readRawAll();
+    uint16_t lo = 1023, hi = 0;
+    for (uint8_t i = 0; i < N_SENS; i++) { if (rawV[i] < lo) lo = rawV[i]; if (rawV[i] > hi) hi = rawV[i]; }
+    uint16_t mid = (lo + hi) / 2;
+    bool wh = polarityGuess();
+    calBits = 0;
+    for (uint8_t i = 0; i < N_SENS; i++) if (wh ? (rawV[i] > mid) : (rawV[i] < mid)) calBits |= (1u << i);
+    if ((hi - lo) < CAL_MIN_SPAN) calBits = 0;
+    calLive = popcount16(calBits);
+    uint32_t el = millis() - t0;
+    calSecLeft = (el >= CAL_WINDOW_MS) ? 0 : (uint16_t)((CAL_WINDOW_MS - el) / 1000UL);
+    if (millis() - tDraw > DISPLAY_PERIOD_MS) { tDraw = millis(); displayBlocking(); }
+    digitalWrite(led, (millis() / 250) & 1);
+    if (pressedEdge(BUTTON_SELECT_PIN) && calLive > 0) break;
+    if (pressedEdge(BUTTON_DOWN_PIN) || el >= CAL_WINDOW_MS) { digitalWrite(led, LOW); showMsg(MSG_CAL_CANCEL, 800); return false; }
+  }
+  uint16_t sum[N_SENS];
+  for (uint8_t i = 0; i < N_SENS; i++) sum[i] = 0;
+  for (uint8_t s = 0; s < CAL_SAMPLES; s++) {
+    readRawAll();
+    for (uint8_t i = 0; i < N_SENS; i++) sum[i] += rawV[i];
+    delay(2);
+  }
+  for (uint8_t i = 0; i < N_SENS; i++) { baseV[i] = sum[i] / CAL_SAMPLES; rawV[i] = baseV[i]; }
+  whiteHigh = polarityGuess();
+  for (uint8_t i = 0; i < N_SENS; i++) { minV[i] = baseV[i]; maxV[i] = baseV[i]; }
+  scr = SCR_CAL2;
+  bool autoDone = !cfg[P_CAL_AUTO], swept = false;
+  for (;;) {
+    if (!autoDone) { displayBlocking(); autoSweep(); autoDone = true; swept = true; }   // operator hands off: bot sweeps by itself
+    else calSweepSample();
+    uint32_t el = millis() - t0;
+    calSecLeft = (el >= CAL_WINDOW_MS) ? 0 : (uint16_t)((CAL_WINDOW_MS - el) / 1000UL);
+    if (millis() - tDraw > DISPLAY_PERIOD_MS) { tDraw = millis(); displayBlocking(); }
+    digitalWrite(led, (millis() / 120) & 1);
+    if ((pressedEdge(BUTTON_SELECT_PIN) || swept) && calGoodLive >= CAL_MIN_GOOD) break;   // auto mode locks by itself
+    if (el >= CAL_WINDOW_MS) { if (calGoodLive >= CAL_MIN_GOOD) break; loadCalibration(); digitalWrite(led, LOW); showMsg(MSG_CAL_CANCEL, 800); return false; }
+    if (pressedEdge(BUTTON_DOWN_PIN)) { loadCalibration(); digitalWrite(led, LOW); showMsg(MSG_CAL_CANCEL, 800); return false; }
+  }
+  digitalWrite(led, LOW);
+  computeScales();
+  uint8_t rw = 0;
+  for (uint8_t i = 0; i < N_SENS; i++) if (normOf(i, baseV[i]) >= actThr[i]) rw++;
+  refWidth = rw;
+  calValid = (goodCnt >= CAL_MIN_GOOD) && refWidth >= 1 && refWidth <= 8;
+  saveCalibration();
+  showMsg(calValid ? MSG_CAL_OK : MSG_CAL_BAD, 1200);
+  return calValid;
+}
+
+// ============================================================================
+// 10. TURN-STRING LOGGER (planner 0 compression  +  raw route for planner 1)
+// ============================================================================
+static uint16_t angleOf(char t) {
+  switch (t) { case 'L': return 270; case 'R': return 90; case 'B': case 'U': return 180; default: return 0; }
+}
+static char turnSum(char a, char b, char c) {
+  uint16_t s = (angleOf(a) + angleOf(b) + angleOf(c)) % 360;
+  switch (s) { case 90: return 'R'; case 180: return 'B'; case 270: return 'L'; default: return 'S'; }
+}
+static void simplifyTail() {
+  while (pathLen >= 3 && path[pathLen - 2] == 'B') {
+    char z = turnSum(path[pathLen - 3], 'B', path[pathLen - 1]);
+    pathLen -= 2; path[pathLen - 1] = z;
+  }
+}
+void compressPath() {
+  bool changed;
+  do {
+    changed = false;
+    for (uint8_t i = 1; (uint8_t)(i + 1) < pathLen; i++) {
+      if (path[i] == 'B') {
+        path[i - 1] = turnSum(path[i - 1], 'B', path[i + 1]);
+        for (uint8_t k = i; (uint8_t)(k + 2) < pathLen; k++) path[k] = path[k + 2];
+        pathLen -= 2; changed = true; break;
+      }
+    }
+  } while (changed);
+}
+static uint8_t loopPeriod() {                    // last 2p tokens = two identical blocks (a lap driven twice)
+  for (uint8_t p = LOOP_MIN_PERIOD; p <= LOOP_MAX_PERIOD; p++) {
+    if (pathLen < 2 * p) break;
+    bool same = true; uint8_t turns = 0;
+    for (uint8_t j = 0; j < p; j++) {
+      char a = path[pathLen - 1 - j], b = path[pathLen - 1 - j - p];
+      if (a != b || a == 'B' || a == 'U') { same = false; break; }
+      if (a == 'L' || a == 'R') turns++;
+    }
+    if (same && turns >= 2) return p;
+  }
+  return 0;
+}
+void logToken(char t) {
+  // v3: once we are exploring PAST the end box the raw log is no longer the route home -
+  // the graph is.  Freezing it keeps a known-good fallback and stops RAW_MAX overflowing.
+  if (exploreMore) return;
+  if (pathLen >= RAW_MAX) { rawOverflow = true; return; }
+  path[pathLen++] = t;
+  if (cfg[P_PLANNER] == 0 || graphBad) {         // planner 0, or graph unusable: online simplification + loop guard
+    simplifyTail();
+    if (t != 'B' && t != 'U') {
+      uint8_t p = loopPeriod();
+      if (p) { forbidTok = path[pathLen - 2 * p]; pathLen -= 2 * p; escapeFlag = true; }
+    }
+  }
+}
+static bool exitAvail(char t, const Exits &e) {
+  return (t == 'B') || (t == 'U') || (t == 'L' && e.L) || (t == 'S' && e.S) || (t == 'R' && e.R);
+}
+static char pickExit(const Exits &e, bool useEscape) {
+  uint8_t nAvail = (e.L ? 1 : 0) + (e.S ? 1 : 0) + (e.R ? 1 : 0);
+  const char *order = cfg[P_PRIO] ? "RSL" : "LSR";
+  for (uint8_t k = 0; k < 3; k++) {
+    char t = order[k];
+    if (!exitAvail(t, e)) continue;
+    if (useEscape && escapeFlag && nAvail > 1 && t == forbidTok) continue;
+    return t;
+  }
+  return 'B';
+}
+
+// ============================================================================
+// 11. JUNCTION GRAPH  (planner 1)
+// ============================================================================
+static inline uint8_t nodeKind(uint8_t v) { return g[v].mask >> 4; }
+static inline uint8_t getBk(uint8_t v, uint8_t d) { return (g[v].bk >> (2 * d)) & 3; }
+static inline uint8_t getCr(uint8_t v, uint8_t d) { return (g[v].cr >> (2 * d)) & 3; }
+static inline void setBk(uint8_t v, uint8_t d, uint8_t val) { g[v].bk = (g[v].bk & ~(3 << (2 * d))) | (val << (2 * d)); }
+static inline void setCr(uint8_t v, uint8_t d, uint8_t val) { g[v].cr = (g[v].cr & ~(3 << (2 * d))) | (val << (2 * d)); }
+static inline uint8_t absDir(char t) { return (gHead + (t == 'L' ? 3 : t == 'R' ? 1 : t == 'B' ? 2 : 0)) & 3; }
+static char relTok(uint8_t d) {
+  switch ((d - gHead) & 3) { case 0: return 'S'; case 1: return 'R'; case 2: return 'B'; default: return 'L'; }
+}
+
+static void graphInit() {
+  memset(g, 0, sizeof(g));
+  nNodes = 1;
+  g[0].x = 0; g[0].y = 0; g[0].mask = (K_START << 4) | 1;
+  for (uint8_t d = 0; d < 4; d++) g[0].to[d] = (d == 0) ? -1 : -2;
+  gHead = 0; gX = 0; gY = 0; legAcc = 0; pendLen = 0; pendCorners = 0;
+  { int32_t cs = (int32_t)cfg[P_CREEP_PWM] - cfg[P_DEADB]; if (cs < 1) cs = 1;
+    accScale = ((uint32_t)cfg[P_CREEP_MM] << 16) / ((uint32_t)MM_PER_UNIT * (uint32_t)cs * (uint32_t)cfg[P_NODE_CREEP]);
+    if (accScale < 1) accScale = 1; }
+  pendFrom = 0; pendDir = 0; curNode = 0; graphBad = false; graphAmbig = false; graphWhy = 0;
+}
+static void graphFlushLeg() {
+  uint32_t uu = (legAcc * accScale) >> 16;
+  if (uu > 4000) uu = 4000;
+  uint16_t u = (uint16_t)uu;
+  legAcc -= (((uint32_t)u << 16) / accScale);
+  gX += DXd[gHead] * (int16_t)u; gY += DYd[gHead] * (int16_t)u;
+  pendLen += u;
+}
+static void graphTurnHeading(char t) {
+  if (t == 'L') gHead = (gHead + 3) & 3;
+  else if (t == 'R') gHead = (gHead + 1) & 3;
+  else if (t == 'B') gHead = (gHead + 2) & 3;
+}
+static void graphCorner(char t) { graphFlushLeg(); graphTurnHeading(t); if (pendCorners < 3) pendCorners++; }
+static void graphBeginEdge(int8_t v, uint8_t dir) {
+  pendFrom = v; pendDir = dir; pendLen = 0; pendCorners = 0; legAcc = 0; gHead = dir; curNode = v;
+}
+static int8_t newNode(uint8_t mask4, uint8_t kind) {
+  if (nNodes >= MAX_NODES) { graphBad = true; graphWhy = 3; return -1; }
+  GNode &n = g[nNodes];
+  memset(&n, 0, sizeof(n));
+  n.x = gX; n.y = gY; n.mask = (kind << 4) | mask4;
+  for (uint8_t d = 0; d < 4; d++) n.to[d] = (mask4 & (1 << d)) ? -1 : -2;
+  return (int8_t)(nNodes++);
+}
+static void linkEdge(int8_t u, uint8_t du, int8_t v, uint8_t dv, uint16_t len, uint8_t crn) {
+  uint8_t L = (len > 255) ? 255 : (uint8_t)len;
+  if (L == 0) L = 1;
+  g[u].to[du] = v; g[u].len[du] = L; setBk(u, du, dv); setCr(u, du, crn);
+  g[v].to[dv] = u; g[v].len[dv] = L; setBk(v, dv, du); setCr(v, dv, crn);
+}
+// cheapest known-graph distance from src to every node (edge lengths)
+static void graphDistFrom(uint8_t src, uint16_t *dist) {
+  done_t done = 0;
+  for (uint8_t i = 0; i < nNodes; i++) dist[i] = 0xFFFF;
+  dist[src] = 0;
+  for (;;) {
+    int8_t u = -1; uint16_t bd = 0xFFFF;
+    for (uint8_t i = 0; i < nNodes; i++) if (!(done & ((done_t)1 << i)) && dist[i] < bd) { bd = dist[i]; u = (int8_t)i; }
+    if (u < 0) return;
+    done |= ((done_t)1 << u);
+    for (uint8_t d = 0; d < 4; d++) {
+      int8_t w = g[u].to[d];
+      if (w < 0) continue;
+      uint16_t c = bd + g[u].len[d];
+      if (c < dist[w]) dist[w] = c;
+    }
+  }
+}
+// arrival at a node after a leg. kind = K_JUNC / K_DEAD / K_END.  Returns node id (or -1).
+static int8_t graphArrive(uint8_t kind, uint8_t mask4) {
+  graphFlushLeg();
+  uint8_t b = (gHead + 2) & 3;
+  int8_t known = g[pendFrom].to[pendDir];
+  int8_t v = -1;
+  if (known >= 0) {                                   // identity comes from the graph
+    v = known;
+    if ((g[v].mask & 15) != mask4) { graphBad = true; graphWhy = 1; }
+    else if (getBk(pendFrom, pendDir) != b) { graphBad = true; graphWhy = 2; }
+    gX = g[v].x; gY = g[v].y;
+  } else {
+    if (kind == K_JUNC) {                             // try to close a loop
+      uint16_t dg[MAX_NODES];
+      graphDistFrom((uint8_t)pendFrom, dg);          // known-graph distance u -> every node
+      uint16_t bestD = 0xFFFF, second = 0xFFFF; int8_t best = -1;
+      for (uint8_t i = 1; i < nNodes; i++) {
+        if (nodeKind(i) != K_JUNC) continue;
+        if ((g[i].mask & 15) != mask4) continue;      // same absolute exit pattern
+        if (g[i].to[b] != -1) continue;               // that exit must still be unexplored
+        if ((int8_t)i == pendFrom && b == pendDir) continue;
+        if (dg[i] == 0xFFFF) continue;
+        // drift only accumulates around the LOOP (new edge + known path back), common-mode error cancels
+        uint16_t loopLen = pendLen + dg[i];
+        uint16_t tol = cfg[P_MERGE_BASE] / MM_PER_UNIT + (uint16_t)(((uint32_t)cfg[P_MERGE_PCT] * loopLen) / 100);
+        int16_t dx = g[i].x - gX, dy = g[i].y - gY;
+        uint16_t d = (uint16_t)((dx < 0 ? -dx : dx) + (dy < 0 ? -dy : dy));
+        if (d <= tol) {
+          if (d < bestD) { second = bestD; bestD = d; best = (int8_t)i; }
+          else if (d < second) second = d;
+        }
+      }
+      if (best >= 0) {
+        if (second != 0xFFFF && second < 2 * bestD + cfg[P_MERGE_BASE] / MM_PER_UNIT) { graphAmbig = true; graphBad = true; graphWhy = 4; }  // v3: ambiguous => graph is NOT trustworthy, fall back to the raw route
+        else v = best;
+      }
+    }
+    bool merged = (v >= 0);
+    if (!merged) { v = newNode(mask4, kind); if (v < 0) return -1; }
+    linkEdge(pendFrom, pendDir, v, b, pendLen, pendCorners);
+    if (merged) { gX = g[v].x; gY = g[v].y; }
+  }
+  curNode = v;
+  return v;
+}
+static bool hasUnexplored(uint8_t v) {
+  for (uint8_t d = 0; d < 4; d++) if (g[v].to[d] == -1) return true;
+  return false;
+}
+// is an unexplored exit at u worth driving to?  Heuristic A*-style bound: known distance START->u plus the
+// straight (Manhattan) distance u->END must beat the best known START->END length.
+static bool usefulNode(uint8_t u, const uint16_t *dstart, uint16_t best) {
+  if (!hasUnexplored(u)) return false;
+  int16_t dx = g[u].x - g[endNode].x, dy = g[u].y - g[endNode].y;
+  uint16_t lb = dstart[u] + (uint16_t)((dx < 0 ? -dx : dx) + (dy < 0 ? -dy : dy));
+  return (uint16_t)(lb + best / 16 + 4) < best;
+}
+// first exit direction on the cheapest known route from src to: mode 0 nearest node with an unexplored exit,
+// mode 1 nearest USEFUL unexplored node (explore-more), mode 2 the END node.
+static int8_t nearestFrontierDir(uint8_t src, uint8_t mode) {
+  uint16_t dist[MAX_NODES]; uint8_t first[MAX_NODES]; done_t done = 0;
+  uint16_t dstart[MAX_NODES]; uint16_t best = 0xFFFF;
+  if (mode == 1) { graphDistFrom(0, dstart); best = dstart[endNode]; }
+  for (uint8_t i = 0; i < nNodes; i++) dist[i] = 0xFFFF;
+  dist[src] = 0;
+  for (;;) {
+    int8_t u = -1; uint16_t bd = 0xFFFF;
+    for (uint8_t i = 0; i < nNodes; i++) if (!(done & ((done_t)1 << i)) && dist[i] < bd) { bd = dist[i]; u = (int8_t)i; }
+    if (u < 0) return -1;
+    done |= ((done_t)1 << u);
+    if (u != (int8_t)src) {
+      if (mode == 0 && hasUnexplored(u)) return (int8_t)first[u];
+      if (mode == 1 && usefulNode((uint8_t)u, dstart, best)) return (int8_t)first[u];
+      if (mode == 2 && u == endNode) return (int8_t)first[u];
+    }
+    for (uint8_t d = 0; d < 4; d++) {
+      int8_t w = g[u].to[d];
+      if (w < 0) continue;
+      uint16_t c = bd + g[u].len[d] + 1;
+      if (c < dist[w]) { dist[w] = c; first[w] = (u == (int8_t)src) ? d : first[u]; }
+    }
+  }
+}
+// dry-run decision at junction v: unexplored exits first (priority order), else go to nearest frontier
+static char graphDecide(uint8_t v, const Exits &ex) {
+  const char *order = cfg[P_PRIO] ? "RSL" : "LSR";
+  if (exploreMore) {                                   // phase 2 after the first END contact
+    // v3: stop exploring on time, OR before the node table fills (3 slots of head-room
+    //     so the nodes met on the way home still fit).
+    bool timeUp = ((millis() - runStartMs) / 1000UL) >= (uint32_t)cfg[P_EXPLORE_S];
+    if (nNodes + 3 >= MAX_NODES) timeUp = true;
+    if (!timeUp) {
+      for (uint8_t k = 0; k < 3; k++) {                // local frontier first
+        char t = order[k];
+        if (!exitAvail(t, ex)) continue;
+        if (g[v].to[absDir(t)] == -1) return t;
+      }
+      // v3: ANY frontier, not only the ones that could shorten START->END.  Checkpoints are
+      //     worth 25 points each and we cannot see them, so coverage is what pays.
+      int8_t d1 = nearestFrontierDir(v, 0);
+      if (d1 >= 0) { char t = relTok((uint8_t)d1); if (exitAvail(t, ex)) return t; }
+    }
+    int8_t d2 = nearestFrontierDir(v, 2);              // nothing left (or budget spent): go to END
+    if (d2 >= 0) { char t = relTok((uint8_t)d2); if (exitAvail(t, ex)) return t; }
+  }
+  for (uint8_t k = 0; k < 3; k++) {
+    char t = order[k];
+    if (!exitAvail(t, ex)) continue;
+    if (g[v].to[absDir(t)] == -1) return t;
+  }
+  int8_t d0 = nearestFrontierDir(v, 0);
+  // v3: a frontier direction is only safe if this junction really has that exit; after a bad
+  //     merge it may not, and pivotToLine would spin until PIVOT_TIMEOUT and abort the run.
+  if (d0 >= 0) { char t = relTok((uint8_t)d0); if (exitAvail(t, ex)) return t; }
+  return pickExit(ex, false);
+}
+
+// ---- planner: Dijkstra over (node, arrival direction) states ---------------
+static uint16_t edgeCost(uint8_t v, uint8_t in, uint8_t d) {
+  uint8_t rel = (d - ((in + 2) & 3)) & 3;            // 0 S, 1 R, 3 L
+  uint8_t crn = getCr(v, d);
+  uint16_t c = g[v].len[d];
+  if (boostMode && crn == 0 && rel == 0) c = (uint16_t)(((uint32_t)c * cfg[P_BOOST_COST]) / 100);
+  c += NODE_PASS_COST;
+  if (rel != 0) c += cfg[P_TURN_COST];
+  c += (uint16_t)crn * cfg[P_TURN_COST];
+  return c;
+}
+static bool planShortest() {
+  uint16_t dist[MAX_NODES * 4]; uint8_t done[(MAX_NODES * 4 + 7) / 8];
+  uint8_t S = nNodes * 4;
+  for (uint8_t s = 0; s < S; s++) dist[s] = 0xFFFF;
+  memset(done, 0, sizeof(done));
+  dist[2] = 0;                                        // START node, heading 0 => back dir 2
+  for (;;) {
+    int16_t u = -1; uint16_t bd = 0xFFFF;
+    for (uint8_t s = 0; s < S; s++) if (!(done[s >> 3] & (1 << (s & 7))) && dist[s] < bd) { bd = dist[s]; u = s; }
+    if (u < 0) break;
+    done[u >> 3] |= (1 << (u & 7));
+    uint8_t v = u >> 2, in = u & 3;
+    if (nodeKind(v) == K_END) continue;
+    for (uint8_t d = 0; d < 4; d++) {
+      if (!(g[v].mask & (1 << d)) || d == in) continue;
+      int8_t w = g[v].to[d];
+      if (w < 0 || nodeKind(w) == K_DEAD) continue;
+      uint8_t s2 = (uint8_t)(w * 4 + getBk(v, d));
+      uint16_t c = bd + edgeCost(v, in, d);
+      if (c < dist[s2]) dist[s2] = c;
+    }
+  }
+  int16_t best = -1; uint16_t bc = 0xFFFF;
+  for (uint8_t s = 0; s < S; s++) if (nodeKind(s >> 2) == K_END && dist[s] < bc) { bc = dist[s]; best = s; }
+  if (best < 0) return false;
+  char tmp[PLAN_MAX]; uint8_t n = 0;
+  int16_t s = best;
+  while (s != 2) {
+    bool found = false;
+    for (uint8_t sp = 0; sp < S && !found; sp++) {
+      if (dist[sp] == 0xFFFF) continue;
+      uint8_t v = sp >> 2, in = sp & 3;
+      if (nodeKind(v) == K_END) continue;
+      for (uint8_t d = 0; d < 4; d++) {
+        if (!(g[v].mask & (1 << d)) || d == in) continue;
+        if (g[v].to[d] != (int8_t)(s >> 2) || getBk(v, d) != (s & 3)) continue;
+        if ((uint16_t)(dist[sp] + edgeCost(v, in, d)) != dist[s]) continue;
+        if (v != 0) {
+          uint8_t rel = (d - ((in + 2) & 3)) & 3;
+          if (n >= PLAN_MAX) return false;
+          tmp[n++] = (rel == 0) ? 'S' : (rel == 1) ? 'R' : 'L';
+        }
+        s = sp; found = true; break;
+      }
+    }
+    if (!found) return false;
+  }
+  for (uint8_t i = 0; i < n; i++) path[i] = tmp[n - 1 - i];
+  pathLen = n;
+  return true;
+}
+
+// ============================================================================
+// 12. SENSOR-LOCKED PIVOT  (skip = number of side lines to ignore before locking)
+// ============================================================================
+bool pivotToLine(int8_t dir, bool anyLine, uint8_t skip, int16_t pwm) {
+  uint32_t t0 = millis();
+  uint8_t stable = 0;
+  setMotors(dir * pwm, -dir * pwm);
+  for (;;) {                                           // leave the line under us
+    readSensors();
+    bool gone = anyLine ? (noiseCnt == 0) : (ctrCnt == 0);
+    stable = gone ? (stable + 1) : 0;
+    if (stable >= 2) break;
+    if (millis() - t0 > PIVOT_LEAVE_MAX_MS) break;
+  }
+  stable = 0;
+  for (;;) {                                           // acquire the target
+    readSensors();
+    bool got = anyLine ? (actCnt > 0) : ((actMask & MASK_CORE) != 0);
+    stable = got ? (stable + 1) : 0;
+    if (stable >= PIVOT_STABLE_SAMPLES) {
+      if (anyLine) {                                   // line seen by *any* sensor: finish slowly until the
+        setMotors(dir * PIVOT_SLOW_PWM, -dir * PIVOT_SLOW_PWM);   // centre partition holds it (clean hand-off to PID)
+        uint32_t ta = millis();
+        while (millis() - ta < PIVOT_ALIGN_MS) {
+          readSensors();
+          if ((actMask & MASK_CENTER) != 0 && ctrCnt >= 1) break;
+          if (abortHeld()) { motorsStop(); return false; }
+        }
+        break;
+      }
+      if (skip == 0) break;
+      uint8_t clr = 0;                                 // a side line we must pass: wait till clear
+      while (clr < 2) {
+        readSensors();
+        clr = ((actMask & MASK_CORE) == 0) ? (clr + 1) : 0;
+        if (millis() - t0 > PIVOT_TIMEOUT_MS || abortHeld()) { motorsStop(); return false; }
+      }
+      skip--; stable = 0;
+    }
+    if (millis() - t0 > PIVOT_TIMEOUT_MS || abortHeld()) { motorsStop(); return false; }
+  }
+  setMotors(-dir * PIVOT_BRAKE_PWM, dir * PIVOT_BRAKE_PWM);
+  delay(cfg[P_PIVBRK]);
+  motorsShortBrake(); delay(PIVOT_SETTLE_MS); motorsStop();
+  readSensors();
+  if (noiseCnt == 0) {
+    setMotors(-dir * PIVOT_SLOW_PWM, dir * PIVOT_SLOW_PWM);
+    uint32_t t1 = millis();
+    while (millis() - t1 < PIVOT_RECOVER_MS) { readSensors(); if (actCnt > 0) break; }
+    motorsStop();
+  }
+  return true;
+}
+
+// ============================================================================
+// 13. NODE HANDLING
+// ============================================================================
+Exits scanNode() {
+  Exits ex = { false, false, false, false };
+  uint16_t latchL = 0, latchR = 0, prev = actMask;
+  uint32_t wideStart = isEndWide() ? millis() : 0;
+  uint32_t t0 = millis();
+  setMotors(cfg[P_CREEP_PWM], cfg[P_CREEP_PWM]);
+  for (;;) {
+    bool w = isEndWide();
+    if (w) {
+      if (!wideStart) wideStart = millis();
+      if (millis() - wideStart >= (uint32_t)cfg[P_END_CONF]) { setEndLed(true); ex.endBox = true; return ex; }
+    } else wideStart = 0;
+    uint32_t el = millis() - t0;
+    if (el >= (uint32_t)cfg[P_NODE_CREEP] && !(w && el < (uint32_t)cfg[P_NODE_CREEP] + END_EXTRA_MS)) break;
+    readSensors();
+    uint16_t both = prev & actMask;
+    latchL |= both & MASK_WING_L; latchR |= both & MASK_WING_R;
+    prev = actMask;
+  }
+  brakeStop(NODE_BRAKE_REV_MS, NODE_BRAKE_HOLD_MS);
+  delay(NODE_SETTLE_MS);
+  uint8_t votes = 0;
+  for (uint8_t k = 0; k < 8; k++) {
+    readSensors();
+    if (ctrCnt >= 1 && thick10(ctrCnt) < (uint16_t)cfg[P_WIDE_X10]) votes++;
+    delay(1);
+  }
+  ex.S = (votes >= 5);
+  ex.L = (popcount16(latchL) >= 2);
+  ex.R = (popcount16(latchR) >= 2);
+  return ex;
+}
+
+void finishAtEnd(bool dry) {
+  setEndLed(true);
+  motorsShortBrake(); delay(60); motorsStop();
+  runFinalMs = millis() - runStartMs;
+  if (dry) {
+    if (cfg[P_PLANNER] == 1) {
+      bool planned = false;
+      if (!graphBad) planned = planShortest();        // overwrites path[] with the shortest L/S/R plan
+      if (planned) pathKind = 'G';
+      else {
+        // v3: the frozen first-END prefix is always a route that physically worked.
+        if (pathLenAtEnd) { pathLen = pathLenAtEnd; rawOverflow = false; }
+        if (rawOverflow) { pathLen = 0; pathKind = '-'; }
+        else { compressPath(); pathKind = 'R'; }       // raw route, dead-end ('B') detours pruned
+      }
+    } else { compressPath(); pathKind = 'C'; }
+    savePath();
+  }
+  isDry = dry;
+  scr = SCR_DONE;
+  displayBlocking();
+}
+
+static bool execTurn(char t, const Exits &ex, bool deadEnd, RunResult *res) {
+  bool ok = true;
+  if (t == 'L')      ok = pivotToLine(-1, false, 0, cfg[P_TURN_PWM]);
+  else if (t == 'R') ok = pivotToLine(+1, false, 0, cfg[P_TURN_PWM]);
+  else if (t == 'B' || t == 'U') {
+    int8_t dir = cfg[P_UTURN_DIR] ? 1 : -1;
+    if (deadEnd) ok = pivotToLine(dir, true, 0, cfg[P_UTURN_PWM]);
+    else {
+      uint8_t skip = (dir > 0) ? (ex.R ? 1 : 0) : (ex.L ? 1 : 0);   // side line passed on the way round
+      ok = pivotToLine(dir, false, skip, cfg[P_UTURN_PWM]);
+    }
+  }
+  if (!ok) { motorsStop(); *res = RES_FAIL; return false; }
+  return true;
+}
+
+// after first END contact (explore-more): brake, reverse straight until the array sees only the thin line again,
+// then U-turn on the stem (any-line pivot).  The LED stays ON.
+static bool backOutOfEnd(RunResult *res) {
+  brakeStop(NODE_BRAKE_REV_MS, NODE_BRAKE_HOLD_MS);
+  setMotors(-cfg[P_CREEP_PWM], -cfg[P_CREEP_PWM]);
+  uint32_t t0 = millis(); uint8_t ok = 0;
+  while (millis() - t0 < 2000) {
+    readSensors();
+    bool thin = !isEndWide() && actCnt >= 1 && actCnt <= refWidth + 2;
+    ok = thin ? (ok + 1) : 0;
+    if (ok >= 4) break;
+    if (abortHeld()) { motorsStop(); *res = RES_ABORT; return false; }
+  }
+  uint32_t t1 = millis();                              // all sensors are out of the box => the axle is already one sensor-
+  while (millis() - t1 < END_BACKOUT_MARGIN_MS) readSensors();         // distance outside it; the wings (radius < D) cannot reach the box
+  motorsStop();
+  // centre-partition lock (not any-line): the swept-back wings may still brush the white box during the turn
+  return pivotToLine(cfg[P_UTURN_DIR] ? 1 : -1, false, 0, cfg[P_UTURN_PWM]);
+}
+
+static void consumeBack() { if (replayIdx < pathLen && path[replayIdx] == 'B') replayIdx++; }
+
+bool handleNode(bool dry, RunResult *res) {
+  Exits ex = scanNode();
+  bool useG = dry && cfg[P_PLANNER] == 1 && !graphBad;
+  if (cfg[P_CREEP_PWM] > cfg[P_DEADB]) legAcc += (uint32_t)(cfg[P_CREEP_PWM] - cfg[P_DEADB]) * (uint32_t)cfg[P_NODE_CREEP];
+  if (ex.endBox) {
+    if (useG) {
+      graphArrive(K_END, 1 << ((gHead + 2) & 3));
+      // a U-turn in place needs ~2.5 sensor-distances of line between the box and the previous junction
+      uint16_t cu = cfg[P_CREEP_MM] / MM_PER_UNIT;       // creep distance ~ one sensor-to-axle distance
+      if (cfg[P_EXPLORE] && !exploreMore && !graphBad && (uint16_t)(pendLen * 2) >= (uint16_t)(5 * cu) && ((millis() - runStartMs) / 1000UL) < (uint32_t)cfg[P_EXPLORE_S]) {
+        // v3: bank everything we have already earned BEFORE leaving the box again:
+        //     the LED is on, the route that works is stored in EEPROM, 30+5 points are safe.
+        pathLenAtEnd = pathLen;
+        { uint8_t keep = pathLen; char tmp[RAW_MAX];
+          memcpy(tmp, path, keep);
+          compressPath(); savePath();                   // safety net in EEPROM
+          memcpy(path, tmp, keep); pathLen = keep; }    // restore the un-compressed prefix
+        runFinalMs = millis() - runStartMs;
+        delay(600);                                     // let the judges see the LED on the box
+        endNode = curNode; exploreMore = true;
+        uint8_t b = (gHead + 2) & 3;
+        if (!backOutOfEnd(res)) return true;
+        graphTurnHeading('B'); graphBeginEdge(endNode, b);
+        armNow = true;                                   // a junction may already be under the sensors after the turn
+        return false;
+      }
+    }
+    finishAtEnd(dry); *res = RES_END; return true;
+  }
+  nodeCount++;
+  uint8_t n = (ex.L ? 1 : 0) + (ex.S ? 1 : 0) + (ex.R ? 1 : 0);
+  char tok;
+  if (n == 0) {                                       // dead end at a node
+    tok = 'B';
+    if (dry) {
+      if (useG) { int8_t v = graphArrive(K_DEAD, 1 << ((gHead + 2) & 3)); if (v >= 0 && !graphBad) { uint8_t b = (gHead + 2) & 3; graphBeginEdge(v, b); } }
+      logToken('B');
+    } else consumeBack();
+  } else if (n == 1) {                                // corner: forced, not a decision
+    tok = ex.L ? 'L' : (ex.R ? 'R' : 'S');
+    if (useG && tok != 'S') graphCorner(tok);
+  } else {                                            // real junction
+    junctionCount++;
+    if (dry) {
+      int8_t v = -1;
+      if (useG) {
+        uint8_t m = 1 << ((gHead + 2) & 3);
+        if (ex.L) m |= 1 << ((gHead + 3) & 3);
+        if (ex.S) m |= 1 << gHead;
+        if (ex.R) m |= 1 << ((gHead + 1) & 3);
+        v = graphArrive(K_JUNC, m);
+      }
+      if (v >= 0 && !graphBad) tok = graphDecide((uint8_t)v, ex);
+      else tok = pickExit(ex, true);
+      escapeFlag = false;
+      logToken(tok == 'B' ? 'U' : tok);               // 'U' = junction U-turn (never pruned as a dead end)
+      if (v >= 0 && !graphBad) { uint8_t ad = absDir(tok); graphBeginEdge(v, ad); }
+    } else {
+      char want = (replayIdx < pathLen) ? path[replayIdx] : 0;
+      replayIdx++;
+      if (want && exitAvail(want, ex)) tok = (want == 'U') ? 'B' : want;
+      else { mismatchFlag = true; tok = pickExit(ex, false); }
+    }
+  }
+  if (!execTurn(tok, ex, n == 0, res)) return true;
+  return false;
+}
+
+bool handleVoid(bool dry, RunResult *res) {
+  brakeStop(BRAKE_REV_MS, BRAKE_HOLD_MS);
+  if (GAP_PROBE_MS) {
+    setMotors(cfg[P_CREEP_PWM], cfg[P_CREEP_PWM]);
+    uint32_t t0 = millis();
+    while (millis() - t0 < GAP_PROBE_MS) { readSensors(); if (noiseCnt > 0) { motorsStop(); return false; } }
+    motorsStop();
+  }
+  nodeCount++;
+  bool useG = dry && cfg[P_PLANNER] == 1 && !graphBad;
+  Exits none = { false, false, false, false };
+  if (dry) {
+    if (useG) { int8_t v = graphArrive(K_DEAD, 1 << ((gHead + 2) & 3)); if (v >= 0 && !graphBad) { uint8_t b = (gHead + 2) & 3; graphBeginEdge(v, b); } }
+    logToken('B');
+  } else consumeBack();
+  if (!execTurn('B', none, true, res)) return true;
+  return false;
+}
+
+// ============================================================================
+// 14. MAZE RUN
+// ============================================================================
+RunResult runMaze(bool dry) {
+  isDry = dry;
+  junctionCount = 0; nodeCount = 0; replayIdx = 0; pathLenAtEnd = 0;
+  mismatchFlag = false; escapeFlag = false; forbidTok = 0; rawOverflow = false; exploreMore = false; endNode = -1;
+  if (dry) { pathLen = 0; pathKind = '-'; }
+  if (dry && cfg[P_PLANNER] == 1) graphInit(); else nNodes = 0;
+  setEndLed(false);
+  prevErr = 0; curSpeed = cfg[P_APPR_SPD]; cleanSince = 0;
+  nodeArmed = true; quietFlag = false; rearmAt = 0;
+  bool voidActive = false; uint32_t voidSince = 0;
+  bool boostAllowed = boostMode && (!dry || cfg[P_BOOST_DRY]);
+  int16_t baseSpd = dry ? cfg[P_DRY_SPD] : cfg[P_ACT_SPD];
+  int32_t kp10 = cfg[P_KP10], kd = cfg[P_KD];       // integer PID (no float library): KP is stored x10
+  bool trackLeg = dry && cfg[P_PLANNER] == 1;
+  runStartMs = millis();
+  scr = SCR_RUN; displayBlocking();
+  uint32_t tLoop = micros();
+
+  for (;;) {
+    while ((uint32_t)(micros() - tLoop) < CONTROL_PERIOD_US) { }
+    tLoop = micros();
+    readSensors();
+    if (abortHeld()) { motorsStop(); return RES_ABORT; }
+    if (cfg[P_RUN_DISP]) displayService();
+    uint32_t now = millis();
+    if (trackLeg && curSpeed > cfg[P_DEADB]) legAcc += (uint32_t)(curSpeed - cfg[P_DEADB]) * (CONTROL_PERIOD_US / 1000UL);
+
+    if (!nodeArmed) {
+      if ((actMask & MASK_OUTER) == 0) {
+        if (!quietFlag) { quietFlag = true; quietSince = now; }
+        else if (now - quietSince >= REARM_QUIET_MS && now >= rearmAt) nodeArmed = true;
+      } else quietFlag = false;
+    }
+    RunResult res = RES_END;
+
+    if (noiseCnt == 0 && !isEndWide()) {              // VOID: no signal anywhere
+      if (!voidActive) { voidActive = true; voidSince = now; }
+      if (now - voidSince >= VOID_CONFIRM_MS) {
+        voidActive = false;
+        if (handleVoid(dry, &res)) return res;
+        nodeArmed = false; quietFlag = false; rearmAt = millis() + cfg[P_COOLDOWN];
+        prevErr = 0; curSpeed = cfg[P_APPR_SPD]; cleanSince = 0;
+        tLoop = micros();
+      }
+      continue;
+    }
+    voidActive = false;
+
+    bool outer   = (actMask & MASK_OUTER) != 0;
+    bool peaks   = (actMask & (MASK_PEAK_L | MASK_PEAK_R)) != 0;
+    uint16_t ct  = thick10(ctrCnt);
+    bool wideCue = (ct >= (uint16_t)cfg[P_WIDE_X10]);
+    bool endWide = isEndWide();
+
+    if (endWide || (nodeArmed && outer && (wideCue || peaks))) {
+      if (handleNode(dry, &res)) return res;
+      nodeArmed = armNow; quietFlag = false; rearmAt = armNow ? 0 : millis() + cfg[P_COOLDOWN]; armNow = false;
+      prevErr = 0; curSpeed = cfg[P_APPR_SPD]; cleanSince = 0;
+      tLoop = micros();
+      continue;
+    }
+
+    bool approach = nodeArmed && (outer || wideCue);
+    int16_t pos = linePosition();
+    int16_t err = pos;
+    if (approach && wideCue) err = 0;
+    int16_t d = err - prevErr;
+    prevErr = err;
+    int32_t corr = (kp10 * err) / 10 + kd * d;
+    if (corr > 400) corr = 400;                       // keep the correction inside int16 / PWM range
+    if (corr < -400) corr = -400;
+
+    int16_t target = baseSpd;
+    if (boostAllowed) {
+      int16_t ae = (pos < 0) ? -pos : pos;
+      bool clean = (ae <= cfg[P_BOOST_ERR]) && ((actMask & MASK_OUTER) == 0) && (ct <= BOOST_THICK_MAX_X10);
+      if (clean) {
+        if (!cleanSince) cleanSince = now | 1;
+        if (now - cleanSince >= (uint32_t)cfg[P_BOOST_ARM]) target = cfg[P_BOOST_SPD];
+      } else cleanSince = 0;
+    }
+    if (approach) target = cfg[P_APPR_SPD];
+    if (target < curSpeed) {
+      if (curSpeed - target >= BOOST_CUT_MIN_DROP) { motorsShortBrake(); delay(BOOST_CUT_BRAKE_MS); tLoop = micros(); }
+      curSpeed = target;
+    } else {
+      curSpeed += cfg[P_ACCEL];
+      if (curSpeed > target) curSpeed = target;
+    }
+    int16_t l = (int16_t)(curSpeed + corr);
+    int16_t r = (int16_t)(curSpeed - corr);
+    if (l < -cfg[P_MAX_REV]) l = -cfg[P_MAX_REV];
+    if (r < -cfg[P_MAX_REV]) r = -cfg[P_MAX_REV];
+    setMotors(l, r);
+  }
+}
+
+// ============================================================================
+// 15. STATE HANDLERS
+// ============================================================================
+void startRun(bool dry) {
+  if (!calValid) { showMsg(MSG_NO_CAL, 1200); state = STATE_IDLE; scr = SCR_MENU; return; }
+  if (!dry && pathLen == 0) { showMsg(MSG_NO_PATH, 1200); state = STATE_IDLE; scr = SCR_MENU; return; }
+  showMsg(MSG_STARTING, START_DELAY_MS);
+  RunResult r = runMaze(dry);
+  if (r == RES_END) { state = STATE_FINISHED; return; }
+  motorsStop();
+  showMsg(r == RES_FAIL ? MSG_TURN_FAIL : MSG_ABORT, 1500);
+  state = STATE_IDLE; scr = SCR_MENU;
+}
+void menuStep() {
+  if (pressedEdge(BUTTON_UP_PIN))   { boostMode = !boostMode; saveBoost(); }
+  if (pressedEdge(BUTTON_DOWN_PIN)) { menuItem = (menuItem + 1) % MENU_ITEMS; }
+  if (pressedEdge(BUTTON_SELECT_PIN)) {
+    switch (menuItem) {
+      case 0: state = STATE_CALIBRATE;   break;
+      case 1: state = STATE_DRY_RUN;     break;
+      case 2: state = STATE_ACTUAL_RUN;  break;
+      case 3: cfg[P_EXPLORE] = cfg[P_EXPLORE] ? 0 : 1; saveCfg(); break;   // post-END exploration on/off
+      case 4: state = STATE_SENSOR_VIEW; break;
+      case 5: state = STATE_SETTINGS; cfgSel = 0; setIgnoreSel = true; break;
+      default: state = STATE_TEST;       break;
+    }
+    return;
+  }
+  scr = SCR_MENU; displayService();
+}
+void finishedStep() {
+  scr = SCR_DONE; displayService();
+  if (pressedEdge(BUTTON_SELECT_PIN) || pressedEdge(BUTTON_DOWN_PIN)) { setEndLed(false); state = STATE_IDLE; scr = SCR_MENU; }
+}
+void viewStep() {
+  readSensors(); scr = SCR_VIEW; displayService();
+  if (pressedEdge(BUTTON_SELECT_PIN) || pressedEdge(BUTTON_DOWN_PIN)) { state = STATE_IDLE; scr = SCR_MENU; }
+}
+// UP = value+, DOWN = value-, SELECT short = next parameter, SELECT hold = save & exit
+void settingsStep() {
+  static uint32_t selDown = 0;
+  static bool consumed = false;
+  scr = SCR_SET;
+  int16_t lo = (int16_t)pgm_read_word(&CFG_MIN[cfgSel]), hi = (int16_t)pgm_read_word(&CFG_MAX[cfgSel]);
+  int16_t st = (int16_t)pgm_read_byte(&CFG_STEP[cfgSel]);
+  if (repeatPress(BUTTON_UP_PIN))   { cfg[cfgSel] += st; if (cfg[cfgSel] > hi) cfg[cfgSel] = hi; }
+  if (repeatPress(BUTTON_DOWN_PIN)) { cfg[cfgSel] -= st; if (cfg[cfgSel] < lo) cfg[cfgSel] = lo; }
+  bool down = (digitalRead(BUTTON_SELECT_PIN) == LOW);
+  uint32_t now = millis();
+  if (setIgnoreSel) { if (!down) setIgnoreSel = false; displayService(); return; }
+  if (down) {
+    if (selDown == 0) { selDown = now | 1; consumed = false; }
+    else if (!consumed && now - selDown >= SAVE_HOLD_MS) {
+      consumed = true; saveCfg(); showMsg(MSG_SAVED, 700);
+      state = STATE_IDLE; scr = SCR_MENU; selDown = 0; return;
+    }
+  } else if (selDown) {
+    if (!consumed && now - selDown > 40) cfgSel = (cfgSel + 1) % N_CFG;
+    selDown = 0;
+  }
+  displayService();
+}
+void testStep() {
+  setEndLed(true); delay(800); setEndLed(false);
+  setMotors(100, 0); delay(350); motorsStop(); delay(150);
+  setMotors(0, 100); delay(350); motorsStop();
+  delay(1500);                                   // creep test: mark the wheels, measure the distance travelled
+  setMotors(cfg[P_CREEP_PWM], cfg[P_CREEP_PWM]); delay(cfg[P_NODE_CREEP]); brakeStop(NODE_BRAKE_REV_MS, NODE_BRAKE_HOLD_MS);
+  state = STATE_IDLE; scr = SCR_MENU;
+}
+
+// ============================================================================
+// 16. ENTRY POINTS
+// ============================================================================
+void setup() {
+  pinMode(S0, OUTPUT); pinMode(S1, OUTPUT); pinMode(S2, OUTPUT); pinMode(S3, OUTPUT);
+  pinMode(BUTTON_UP_PIN, INPUT_PULLUP);
+  pinMode(BUTTON_DOWN_PIN, INPUT_PULLUP);
+  pinMode(BUTTON_SELECT_PIN, INPUT_PULLUP);
+  pinMode(led, OUTPUT);
+  pinMode(END_LED_PIN, OUTPUT);
+  pinMode(left_motor_forward, OUTPUT);  pinMode(left_motor_backward, OUTPUT);
+  pinMode(right_motor_forward, OUTPUT); pinMode(right_motor_backward, OUTPUT);
+  pinMode(left_motor_speed, OUTPUT);    pinMode(right_motor_speed, OUTPUT);
+  motorsStop();
+  setEndLed(false);
+  ADCSRA = (ADCSRA & ~0x07) | ADC_PRESCALER_BITS;
+  u8g.setColorIndex(1);
+  loadCfg();
+  loadCalibration();
+  loadPath();
+  state = STATE_IDLE; scr = SCR_MENU;
+}
+void loop() {
+  switch (state) {
+    case STATE_IDLE:        menuStep();             break;
+    case STATE_CALIBRATE:   runTahmidCalibration(); state = STATE_IDLE; scr = SCR_MENU; break;
+    case STATE_DRY_RUN:     startRun(true);         break;
+    case STATE_ACTUAL_RUN:  startRun(false);        break;
+    case STATE_FINISHED:    finishedStep();         break;
+    case STATE_SENSOR_VIEW: viewStep();             break;
+    case STATE_SETTINGS:    settingsStep();         break;
+    case STATE_TEST:        testStep();             break;
+  }
+}
