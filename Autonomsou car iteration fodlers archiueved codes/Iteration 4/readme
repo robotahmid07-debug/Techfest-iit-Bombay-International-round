@@ -1,1 +1,34 @@
 Uplaod your codes here
+Rulebook read. Let me set up the full task list and start with the highest-risk item — making a 60° camera work.
+
+Progress so far — everything you asked for is in and tested, except the two scored full-lap runs which are still simulating (they take ~40 min each):
+
+Rounds: round2_basic, round2_intermediate, final, practice, each with graph on/off — in the dashboard, agv round …, and saved across reboots.
+Competition mode: scripts/competition-mode.agv (plus a desktop icon, a dashboard card and agv compete) saves the live calibration and settings, then the car starts by itself on power-on — no click.
+Parking at the end: the lap now comes back through the city and finishes on Erolior Boulevard; the parallel park is derived from the real bay (0.78 × 0.37 m) — two 4.0 s arcs needing 0.77 m.
+60° camera: 20 cm high, 7° down holds a straight lane to 1.6 cm. Higher mounts were worse.
+Traffic lights: 5 of them at 24 cm with 4.5 cm lenses in the object map, and the Wi-Fi UDP feed is believed over the camera on red.
+Calibration selector: chessboard (default) / bird's-eye offsets / mount-numbers-only.
+163/163 unit tests pass.
+
+I'll send the final package with the scored results when the runs finish.
+
+I read the rulebook and built everything into uamc-car-v6-final.zip. 163/163 unit tests, the smoke test and 7/7 behaviour scenarios pass. I can't promise full marks: the lane departures below are real and nothing has run on the car yet.
+
+Rounds — the three runs ask for different things, so the car knows which it's in: round2_basic (lane, stop sign, pedestrian, obstacle), round2_intermediate (+ light, roundabout, parking), final (everything, ends parked), plus practice. Each runs with or without the route plan, so all four combinations you wanted: dashboard card The run, or agv round final graph. The choice survives a power cycle.
+
+Competition mode — scripts/competition-mode.agv (plus a desktop icon, a dashboard card and agv compete on). It saves the calibration and settings you have at that moment, copies them into a profile, and arms the power-on start: switch on, wait the delay, it drives. No click, which is what the rulebook requires. Click again for the dashboard start, which stays the default.
+
+Parking at the end — the lap now returns through the city and finishes on Erolior Boulevard beside the bays. I measured the bays off the artwork (0.78 × 0.37 m, five a side) and the park is derived rather than hand-timed: two 4.0 s arcs at full lock needing 0.77 m of the 0.78 m bay.
+
+Camera at 60° — mounted 20 cm high, 7° down, it holds a straight lane to 1.6 cm of the painted centre. I tried 25, 28, 30 and 32 cm; all were worse, because they push the near edge of the view away from the car. The three mount numbers alone give a full bird's-eye calibration with no chessboard.
+
+Traffic lights — five in the object map at their real 24 cm height and 4.5 cm lens, one at the start box and four at the intersection, and the Wi-Fi UDP feed is already read and believed over the camera on red. Set udp.port to whatever they announce. Signs are 6 × 6 cm at 20 cm, and the six zebra crossings were read straight off the artwork.
+
+Calibration choice — chessboard (default), bird's-eye offsets with four sliders, or mount-numbers-only, per profile.
+
+Three things to know before the run, all in AUDIT.md:
+
+It still leaves its lane. On a free lap it drove 39 m of the circuit and went outside its lane in six places. The worst is just after the start box: the parking strips beside Erolior are the same width as the lane, and the car settles into one. That is the thing to watch in your practice slot, and it costs 5 points each time.
+Junctions. Without the plan the car takes whichever lane runs straight on. With the plan it turns at the four city junctions, triggered by dead reckoning over 60 m, which drifts. Check those four turns in practice before trusting graph mode.
+The maps are rebuilt with python3 tools/build_maps.py — copy your practice PDF to sim/source/Test_track.pdf first. They're too big to ship.
