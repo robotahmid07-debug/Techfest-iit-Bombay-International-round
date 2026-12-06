@@ -1,1 +1,52 @@
 Upaldo your code here
+
+
+
+
+
+While the full lap runs, let me check that the original 163-check test suite still passes with the new code.
+
+Baseline was 163/163. The re-run with the new code is going in the background. Waiting on the full lap now.
+
+Starting a robustness lap in parallel: motors 15% weaker than the config believes (85 rpm vs 100), to test the speed learning.
+
+All green: 163/163 original checks, 23/23 new ones, and the main-loop smoke test. While the last lap runs, I'll check that git won't silently skip the new map files when you push.
+
+The new code (uamc-car-v8.zip) now completes the whole official 60 m lap in the simulator, with every task done and finishing parked in a bay. Your old code went off the track after 2.4 m, at the very first junction out of the start box. Nothing has run on your real car yet, so the numbers below are simulator results only. full_lap_v8.png shows the car's path.
+
+What it does now
+
+Junctions: the car carries the organisers' track drawing and keeps track of where it is by matching what the camera sees against it. The lap is a list of 11 junctions in order, each with its turn. The car confirms each junction when it sees the road open out, and turns the way the lap goes. Your old lane-line follower couldn't do this, because most streets here are painted only at their edges and the lines just stop at junctions.
+Your car's limits: the drawn lap has corners as tight as 0.20 m radius. With your 17.9 cm wheelbase and ±20° steering the car needs at least 0.49 m, so I reshaped those corners to 0.48 m or more, moving the line by at most 10 cm.
+Tunnel, ultrasonic only, and only when the camera can't see: I measured your STL: a 60° arched shell over the speed-curve bend, walls 86 cm apart, 45 cm high inside. When the camera loses the lines between two walls, the car steers on the two side sonars alone. It keeps a steady 5.5° for the bend, works out from both readings how far off-centre and how turned it is, and ignores echoes that aren't the walls (like a pedestrian at the exit). It goes back to the camera as soon as the lines reappear.
+Parking: at the end it reverses into the first free bay, measuring its turn as it goes rather than timing it.
+
+Simulator results
+
+Run	Junctions	Tasks	Closest approach to an obstacle	Tunnel	Parked (offset from bay centre)
+Normal car	11/11	9/9	8.0 cm, no contact	16.6 cm from walls	0.3 cm along, 2.0 cm across
+Motors 15% weaker than the config says	11/11	9/9	11.1 cm	15.1 cm	0.8 cm, 2.3 cm
+Camera tilted 1.5° off	11/11	9/9	8.0 cm	16.1 cm	0.3 cm, 1.4 cm
+Photographic floor texture	11/11	9/9	6.3 cm	19.4 cm	0.3 cm, 1.7 cm
+
+The weak-motor and photographic-texture runs used code from one revision before the final fixes. The tilted-camera row is the final code.
+
+The 9 tasks are:
+
+start light, crosswalks, roundabout
+passing a parked obstacle
+the tunnel on ultrasonics
+a pedestrian at a zebra and one crossing elsewhere (it waits for both)
+stop sign, traffic light (holds on red)
+parking
+
+All 163 of your original tests still pass. I added 23 new ones.
+
+Before you run it on the car
+
+Camera mounting numbers: measure the height, field of view and position on the car carefully. Matching the map depends on them; the tilt angle is fine-tuned automatically while driving. On the dashboard's new route line, quality q should stay above about 0.8.
+Side sonar angle: I assumed 40° outward and 0.30 m ahead of the rear axle. Put the car centred in its lane inside the tunnel and run python3 pi/tunnel.py; it should read about 57 cm left and 61 cm right.
+Traffic-light broadcast: set udp.port to the port the organisers announce. If the car loses sight of the lamp it waits up to 15 s rather than risk running a red; the broadcast releases it immediately.
+Pi 5 speed is unmeasured: the new matching adds about 4 ms per frame here. If the dashboard frame rate drops below about 20, set localizer.max_points: 200.
+
+There's also a junctions mode (camera lane lines, with the junction list deciding the turns). It fails at the start-box exit just like the old code, so only use it if the map can't be used. The full write-up is in AUDIT.md section 11, and you can rerun any of these laps with sim/full_lap.py.
