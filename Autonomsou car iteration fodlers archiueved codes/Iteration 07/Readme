@@ -1,0 +1,29 @@
+Upaldo your codes here:
+
+
+
+
+
+Before adding a pin, one thing in the existing sketch: pin 3 is assigned both to the left sonar's ECHO and to the second motor enable (ENB). Let me check whether that's intentional.
+
+uamc-car-v8-final.zip is ready. You can now choose how the car starts, on the dashboard (Start-up card → Start with) or from the terminal with agv startwith dashboard|power|switch|green. Whichever you pick, the dashboard Run and E-STOP buttons still work.
+
+1. Start switch. Wire a push button from Nano pin A0 to GND; no resistor is needed. You must flash the updated Nano sketch for this to work, and the dashboard warns you if the old one is still on the Nano. A press starts the car 1 s later, so you can take your hand away, and pressing it again while driving stops it. Presses made before the program started are ignored.
+
+2. Power-on. The car drives by itself 5 s after power-on (the delay is adjustable).
+
+3. Green start light. The car stands still until the green light comes on, then goes. In the simulator it decided 0.43 s after the light turned green and was moving at 0.9 s. A 0.1 s flicker doesn't start it.
+
+Strong defaults, no calibration needed: it finds a typical small green lamp or LED (tested at 2–6 cm size, 0.5–2.2 m away). It checks that the lamp is lit, green, small and round.
+Not confused with traffic lights: a green lamp with a dark lamp housing above it is rejected. This was tested with green traffic lights at 0.9 m, at 1.6 m, and right beside the start lamp. The green highway sign is also rejected. The start light is only watched before the run, so once the car is driving no traffic light can start or stop it.
+State machine: armed → watching → (optionally, seen off or red first) → confirming the green for 0.2 s → go.
+Live calibration (optional): put the car in the start box, switch the light on and press Calibrate green start light (or agv startlight calibrate). It learns the lamp's colour and size, and where it sits in the camera image. After that, a green lamp anywhere else is ignored. Forget goes back to the defaults.
+Other dashboard options: only go after the light was seen off or red first, how long the green must stay on, give up and go after N seconds, and Arm to start watching again after a stop.
+
+The new start tests all pass (40 of 40), and so do all the earlier test suites. One check that runs the real main program still fails, but only because the chessboard search is slow on my test machine; your original v7 code fails it in exactly the same way.
+
+Things you need to know:
+
+I couldn't compile the Nano sketch for real, because there's no Arduino compiler on my side. It passes a syntax check against a stand-in for the Arduino library, but compile it in the Arduino IDE before flashing.
+Check your wiring on pin 3: this was already in your sketch, I didn't change it. Pin 3 is used both for the left sonar's ECHO and for the second motor's speed (enable) signal. If the car is really wired like that, the left sonar can't work, and the tunnel driving and side guard both need it. Move one of them to A1–A5 (A0 is now the start switch) and change the pin number at the top of the sketch.
+I fixed a bug in the simulator itself: it never drew green traffic lights, only red. That's why the earlier full-lap runs "lost" the light when it turned green and waited out the 15 s timeout. The car's own code was never affected.
