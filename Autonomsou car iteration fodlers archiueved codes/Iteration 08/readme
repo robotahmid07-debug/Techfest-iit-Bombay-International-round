@@ -1,1 +1,29 @@
 Uplaod your code here
+Status: the junction bench scores against the official lap line. The right-hand rule legitimately takes other exits, so most "LEFT THE ROAD" results are false alarms. I'm dropping that metric and scoring full-track runs by paint contacts, tasks done and parking instead.
+
+The right-hand mode is not finished: the car never completed a lap in simulation, so I can't call it ready for the final round. I packaged what exists as uamc-car-v9-righthand-wip.zip. The mode is off by default and you turn it on with righthand.enable: true in config.yaml. It runs without the map, using the real Pi code in your simulator.
+
+What works in simulation:
+
+Kerb following: the car follows the right kerb with a mean lateral error of 3–4 cm (95th percentile 8 cm).
+Turns at junctions: the first visit to a junction takes the right turn. A forced left exit at the ring-top T also completed and drove up Cuza Voda street.
+Rule change: a pure right-hand rule loops one island forever on this track (confirmed at the first junction). So the mode tries the exit it has used least, in the order right, straight, left. The first visit is still a pure right turn.
+
+What does not work yet:
+
+Full lap: two 600 s runs covered only 83 m and 35 m. Neither finished a lap or reached the parking lot.
+Paint contacts: the runs touched paint in 9,939 and 882 frames, mostly at junctions and on the narrow ring road around Avram Iancu.
+Off-map and stuck runs: one run left the track map and another got stuck outside it.
+Untested:
+straight crossings
+the roundabout ring
+the tunnel
+parking finish
+the differential-versus-steering comparison in tight turns
+Not done: the dashboard card, the agv righthand commands, unit tests, regression runs on the existing suites, and the README update.
+
+Hardware: the Nano sketch uses pin 3 for both the left sonar ECHO and the motor ENB. That conflict was already there, so fix it before any real run. I did no hardware or Arduino compile test.
+
+car/RIGHTHAND_STATUS.md in the zip repeats this. The 72 MB track_full.png is left out; tools/build_maps.py full rebuilds it.
+
+Next: fix junction handling (cutting corners, straight crossings, getting off the map), then run the roundabout, tunnel and parking, then the tight-turn tests. Tell me if you want me to continue with that.
