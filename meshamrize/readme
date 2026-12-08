@@ -1,1 +1,24 @@
 uplaod the codes here
+I'll extract the v1.3 demo and find its auto-calibration routine.
+
+No compiler is installed here, so I'll make careful, minimal edits. I'll reuse the existing autoSweep hook so flash use stays low. Your build has only about 950 bytes of flash left.
+
+I've made the changes in Meshmerize_14CH_LFR_v14_1.ino. I couldn't compile it, because there is no AVR toolchain here, so please compile and test it on your Nano.
+
+Long presses
+
+Holding SELECT in SETTINGS now saves and exits after 3 s (it was 0.8 s).
+Holding SELECT now aborts a run after 5 s (it was 0.4 s). v14 has no reset or delete button, so I took "reset/delete" to mean abort. Tell me if you meant something else.
+
+Calibration
+
+Pressing CALIBRATE now opens a small picker with HAND, AUTO and BACK. UP and DOWN move the cursor and SELECT confirms.
+HAND works as before, but the old "CAL auto 0/1" setting no longer does anything. I left it in the settings table so the saved settings layout doesn't change.
+AUTO uses the v1.3 sweep. Put the bot on the line first.
+It does four timed pivots (left, right, right, left) at half your ACT speed, capped at 80 PWM. Each pivot lasts 500 ms and is followed by a 30 ms counter-nudge and a 200 ms pause.
+It keeps the v14 min/max tracking and the refWidth measurement, so those still work, then locks and saves by itself.
+It waits 1 s after you press SELECT, so you can let go of the bot first.
+If DOWN is pressed or fewer than 12 sensors are good, it restores the old calibration instead of saving.
+The 500 ms per step is my estimate of how long v1.3's 300 analogRead sweeps took, since v14 reads the sensors faster. If the bot turns too far or too little, change CAL_AUTO_STEP_MS.
+
+You have about 950 bytes of flash left, and I expect these changes to use roughly 400 to 600 of them. To keep that down, I reused the existing autoSweep slot for the v1.3 method, so the old three-phase sweep is gone. Please check the size when you compile.
