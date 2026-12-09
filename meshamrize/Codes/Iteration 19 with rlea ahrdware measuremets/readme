@@ -1,1 +1,20 @@
 Uplaod your codes here
+
+
+
+
+
+I added the random fallback as a new setting in Meshmerize_14CH_LFR_v19.ino. The 1.3 demo zip is the same one I had already read for the board's real hardware data (mux wiring, buttons, calibration, motor and PID code). I did not compile it for the Arduino Nano; I only ran it in my simulator.
+
+The new setting is SETTINGS → "RAND after N". It is stored in the robot's memory, so the menu code is otherwise unchanged. The old version of this fallback was always on, so v19 makes it switchable.
+
+0 turns the fallback off. The robot then keeps a fixed left or right hand rule if the map goes wrong.
+Any other value (default 40, steps of 5, up to 250) turns it on. The robot switches to a random turn priority in two cases: when the map is flagged bad or a replay doesn't match, or when the dry run passes N junction decisions without finding the end box. If a dry run passes 2×N decisions without reaching the end box, it stops trusting its map and falls back to the random mode too.
+
+Simulated result, rulebook Fig.1 (30 seeds): on gives a mean score of 308 and off gives 280. With it on, 97% of dry runs finish and 23% find the shortest route; with it off, all 100% finish but only 3% find the shortest route. The other three mazes are identical either way. I kept 40 as the default.
+
+I also changed the saved-settings version byte, so the robot will reload the defaults the first time you flash it.
+
+Files are in /home/claude/Meshmerize_14CH_LFR_v19:
+
+Meshmerize_14CH_LFR_v19.ino
