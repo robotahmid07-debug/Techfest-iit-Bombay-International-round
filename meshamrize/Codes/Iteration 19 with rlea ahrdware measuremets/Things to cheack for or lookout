@@ -1,0 +1,6 @@
+What this means for you:
+
+Reliability depends mostly on how well the axle stops on the junction centre. That is controlled by node creep and cannot be fixed in software alone.
+On the real robot, first measure CREEP mm with the menu test. Then tune node creep in steps of 20 until the robot stops with its axle on the junction centre.
+Wheel encoders or a distance sensor would help far more than further software changes, as the published method I found earlier assumes.
+I still don't have real motor-lag or sensor-noise data from your video. A short, clear clip of one junction turn would let me match the simulator to your robot.
