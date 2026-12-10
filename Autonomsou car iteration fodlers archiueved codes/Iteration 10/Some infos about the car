@@ -22,3 +22,47 @@ What my simulation did not test
 
 The simulated drives had no zebra, light or obstacle events, so sign recognition was not exercised there. The tunnel was simulated.
 Sign recognition is covered only by the 163-check synthetic suite, not by the planned-route drives.
+
+
+
+
+
+Signs
+
+All 11 sign checks pass.
+They use synthetic drawn signs, so they test the pipeline, not accuracy on your printed signs.
+Check	Result
+All 9 sign kinds, voted over frames, at 0.35, 0.6 and 0.9 m	8/8 correct
+Same at 1.2 m	7/8 (priority missed)
+Robustness sweep (light, rotation, blur, noise)	2 misses of 42
+False positives on clutter-only scenes	0/30
+Red STOP sign read as a red light	no
+
+How the car recognises signs (vision.py, SignDetector)
+
+It converts the frame to HSV, then picks out blobs of red, blue, yellow or green. It filters them by size and by how much of the bounding box they fill, which is about 1.0 for a square and 0.785 for a circle.
+It cuts out each blob and compares it with the official sign artwork templates. It also uses signs you teach it (learner.SignClassifier), which override the built-in rule match.
+It votes over several frames before accepting a sign, and estimates the distance from the sign's pixel size.
+It can also use an ONNX model if you supply one. Without one it uses this classical method.
+
+Theoretical lap time
+
+Full speed is π × 0.065 m × 120 rpm / 60 = 0.41 m/s. The 62.7 m lap at that speed would take about 154 s, but the car never runs that fast.
+Config cruise is PWM 170, about 0.19–0.24 m/s. Highway is PWM 195, and events, parking and the tunnel are slower. That puts a real lap at roughly 5–6 minutes.
+The simulator took about 350 s of driving plus 30 s to park.
+
+Ackermann only or both?
+
+Use both, the default.
+The car's steering limit (20° lock) gives a geometric minimum radius of 0.179 / tan 20° = 0.49 m. This track has bends of 0.30 m or tighter at the roundabout entry and some block corners.
+Ackermann speeds stop the rear wheels from scrubbing on a normal arc.
+The counter-rotation "turn help" is the only way to get tighter than 0.49 m.
+I did not run a drive-mode A/B test in the simulator this session. This is reasoning from the geometry.
+
+How good the code is
+
+Passing checks: about 11,400 lines of Pi code. 163 simulator checks plus 35 planner checks pass, and four full simulated drives parked.
+Not verified on the real car: the Nano sketch (two BTS7960 drivers) only had a syntax check. The dashboard was only import-tested, and I did not click through the new card.
+Still unfinished: wall-following (the right-hand mode) never completes the lap. The planner and map driver are the working route.
+Camera dependence: the graph is hand-placed to about ±0.2 m, so the route depends on the camera seeing the lane paint.
+Next step: a slow, supervised first run on the real car.
