@@ -1,0 +1,24 @@
+Nothing was removed from the code. The zip is smaller because I left out two generated simulator files, and I can check that against your old zip if you still have it.
+
+Why the size dropped
+
+I excluded sim/assets/track_full.png from the zip. It is a 75 MB image that python3 sim/tools/build_maps.py full regenerates in seconds.
+I also excluded sim/out/*, which holds old simulation logs.
+All the Pi code is still there: vision.py (1573 lines, with the sign and light detectors), navigator.py, learner.py, calibration.py, vehicle.py, righthand.py and the rest. I changed only localizer.py, main.py, web_dashboard.py and config.yaml, and added explorer.py and its tests.
+
+Calibration, learner, differential/Ackermann steering, sign recognition
+
+Those files are untouched, so they are still there and still used. The drive modes (both, Ackermann, differential, off) are still in vehicle.py.
+The full suite, pi/tests/sim_tests.py, passes 163 of 163 after my changes. That suite covers lane, signs, lights, driving and logic.
+Planned routes use the same pipeline as before, with vision, navigator, steering mix, Nano and servo all in the loop. Only the route comes from the planner.
+
+Does "Compete naturally" cover the whole track?
+
+No. It finishes all five tasks (roundabout, highway, tunnel, traffic light, zebra) and then parks, which is about 58 m of the map. It does not visit every road.
+Follow order does the full official lap of about 62.7 m.
+If you want "visit every road before parking", that is a missing option, and I can add it as a third setting.
+
+What my simulation did not test
+
+The simulated drives had no zebra, light or obstacle events, so sign recognition was not exercised there. The tunnel was simulated.
+Sign recognition is covered only by the 163-check synthetic suite, not by the planned-route drives.
