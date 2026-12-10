@@ -66,3 +66,51 @@ Not verified on the real car: the Nano sketch (two BTS7960 drivers) only had a s
 Still unfinished: wall-following (the right-hand mode) never completes the lap. The planner and map driver are the working route.
 Camera dependence: the graph is hand-placed to about ±0.2 m, so the route depends on the camera seeing the lane paint.
 Next step: a slow, supervised first run on the real car.
+
+
+
+
+
+
+Yes, you can change the pins and other sketch internals freely, as long as the serial protocol stays the same. The Pi only sees the serial text, so it can't tell what happens inside the sketch.
+
+Safe to change
+
+Pin numbers: motor, servo, sonar and button wiring.
+Motor-driver code and PWM details.
+The values SERVO_SLEW_DEG, ESTOP_FRONT_CM and ECHO_TIMEOUT_US.
+
+Keep exactly the same, or the car breaks
+
+Baud rate: Serial.begin(115200), matching serial.baud in config.yaml.
+Commands it must accept (one per line):
+H heartbeat
+D drive
+M<left>,<right> motors
+S steer
+X steering limit
+T trim
+E emergency stop
+R re-arm
+C config
+? status
+Replies:
+ACK,<letter> for each command.
+ERR,… for a bad command.
+BOOT,nano_controller at start-up.
+CFG,… in answer to C.
+Telemetry: the TEL, line format and field order: millis, left cm, front cm, right cm, speed, steer, estop, armed, button, button presses. Also keep the BTN,<count> line.
+Heartbeat watchdog: if no H arrives within HEARTBEAT_TIMEOUT_MS (500), the car must stop. Don't remove this, because it is your safety stop if the Pi hangs.
+Front-sonar e-stop: keep it.
+
+Unchanged and safe to keep in the sketch
+
+Which sign of PWM drives the car forward, and which steering direction is positive. If you swap motor wires or reverse a driver, fix it inside the sketch.
+If left and right are swapped, check the M<left>,<right> order.
+
+Before putting the car on the floor, lift the wheels and test:
+
+forward, reverse, and left and right turns;
+stop when the heartbeat is cut;
+stop on a front obstacle;
+steering centre and limit.
