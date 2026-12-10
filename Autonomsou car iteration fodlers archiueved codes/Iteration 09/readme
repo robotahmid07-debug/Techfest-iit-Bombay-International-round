@@ -1,1 +1,34 @@
 Uplaod your codes here
+I'll start by unpacking the zip in its own directory and reading the status file.
+
+Unpacked your project and rebuilt the track map. Next I'm running the right-hand mode in the simulator to find where it fails at junctions. After that I'll fix it and rewrite the Nano sketch for 2 BTS7960 drivers.
+
+Nano sketch is rewritten for 2x BTS7960 and passes a syntax check. The pin-3 clash is gone. I haven't compiled it with the AVR toolchain, because avr-gcc isn't installed here. The junction bench shows the car leaving the road at J0, J1 and J6 within 15-23 s, so I'm now looking at pictures of those failures to find the cause.
+
+Status: the Nano sketch (2x BTS7960), the left/right-hand switch and the lap exit-plan policy are in. The full lap still does not finish. The first test run took the right-hand road past J0, where the lap turns left, because no left kerb was seen there. I'm now checking that nothing is broken and that left-hand mode runs, then I'll package what exists and tell you exactly where it stands.
+
+Left-hand mode runs without crashing and the existing 163 checks still pass. Now I'll update the status doc and package everything.
+
+The car still does not complete the track in right-hand mode, so I'm not calling it ready. Everything else you asked for is in the zip, uamc-car-v10-wallfollow-wip.zip.
+
+Full lap: not done. In a 200 s simulator run the car came off the start ramp and took the right-hand road past J0, where the official lap turns left. It never saw a left kerb there, so a left turn was never an option. It was lost after about 22 s and touched paint about 300 times near the start box. J1 to J10, the roundabout, the tunnel and parking are untested in this mode. The older mapped mode is still the one that finishes the lap.
+
+What I added:
+
+Left-hand mode: righthand.hand: left runs the same code on a mirrored picture, steering and wheel sides. It starts and runs in the simulator, but it hasn't been driven round the track.
+Exit policy lap (new default): at each junction the car takes the next turn of the official lap. It reads only the turn letters from maps/track_full.json, or a list you put in exit_plan. It resyncs by distance driven, and the roundabout uses roundabout.exit_number.
+Plain bends: a bend in the road is no longer counted as a junction.
+Dev tool: sim/rh_lap.py reports progress along the lap, paint contacts and a picture of the path.
+
+Arduino Nano with two BTS7960 drivers: I rewrote the sketch for this. The project was already on a Nano, and I found no ESP32 references anywhere.
+
+Left driver: RPWM on D3, LPWM on D5.
+Right driver: RPWM on D6, LPWM on D11.
+Enables: all four enable pins joined to A1.
+Sonars: D2/D4, D7/D8 and D10/D12.
+Pin-3 clash: gone, and the software-PWM code is removed.
+Not tested: it passes a syntax check against stub headers only. I could not compile it for the Nano or run it on hardware. Check the motor directions on the bench first; INVERT_LEFT and INVERT_RIGHT flip a side.
+
+The existing 163 simulator checks still pass. The status file RIGHTHAND_STATUS.md has the details.
+
+Next: let J0 accept the planned left turn when the right kerb is a T-wall. Then test J1 to J10 one at a time with rh_lap.py s=<lap m> stop=<lap m>. Want me to continue with that?
