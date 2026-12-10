@@ -1,1 +1,53 @@
 Upadl your codes here
+I'm starting with the full GraphML, to check whether it's the clean road graph I was missing, and then the existing route code.
+
+The file is a proper directed graph, with 505 nodes and 556 edges. Next I'll check how its coordinates line up with the lap map.
+
+The graph shares the map's frame: x runs east and y runs north, in metres, and the start node 263 lands on the start box. I'll load it properly and check how well it matches the stored lap.
+
+Planner and car integration are done (graph planner, TrackMap/RouteDriver swap, config, main.py hooks). Next: import math fix, dashboard card, then drive the generated routes in the simulator.
+
+Dashboard card, config and main.py hooks are in and import cleanly. Now writing the simulator drive script for planned routes (lap, natural, tunnel lanes) and running it.
+
+First sim drive of a planned route: tracking is very good (max 10 cm, mean 2.7 cm off the line over 33 m, through the ring entry). Running three full 650 s drives now (follow order, natural-left, natural-right, with tunnel). Meanwhile I'm writing the unit tests.
+
+Unit tests: 33/35 pass. Found and fixed a real planner bug (it could drive into a closed road's dead end; now it only picks roads that still reach parking, 58/58 closed-road cases pass). The 2 remaining fails are a tight bend (0.25 m) in the natural route; looking at where, and checking the three sim drives.
+
+Explorer unit tests now 35/35. The three full sim drives and the old 163-check suite are running in the background (CPU is shared, so slow). Writing EXPLORER.md while they finish.
+
+The new route planner is built and delivered in UAMC_v11.zip. In the simulator, each of the four planned routes I drove finished and parked in a bay. The planner is off by default, so the car behaves as before until you switch it on.
+
+What you get
+
+Follow order: takes the official junction order from the graph, or your own list such as R L L R S.
+Compete naturally: one open road, it follows it. Several roads, it goes by your preferred side and a nearest-missing-task score. It never repeats a road while a new one is open, finishes all five tasks, then heads for the parking lane. It has a "check order" tick.
+Dashboard card "Route planner":
+Route select: stored lap, follow order or compete naturally.
+Preferred side, order text box and the two ticks.
+Sliders for goal bias, loop limit, tasks before parking, planning budget and tightest turn.
+"Re-plan from here" and "Reset planner to defaults".
+Every change is saved immediately. The reset restores the config.yaml values and deletes your saved overrides.
+Defaults: mode order, prefer right, goal_bias 0.7, loops avoided, 5 tasks before parking.
+
+Test results
+
+Planner tests: pi/tests/explorer_tests.py passes 35 of 35.
+All 90 combinations of side, bias, check-order and loop-limit finish with all five tasks and parking.
+Any single closed road that has a way round is planned around. That was 58 of 58 cases.
+Existing suite: pi/tests/sim_tests.py still passes 163 of 163.
+Simulator drives (with the tunnel, but without zebra, light or obstacle events):
+Run	Route length	Result	Mean / max off the line
+Follow order	62.7 m	parked	2.5 / 11 cm
+Natural, prefer left	58.2 m	parked	2.5 / 11 cm
+Natural, prefer right	58.3 m	parked	3.0 / 19 cm
+Natural, road blocked at 20 m, then re-planned	38 m after the re-plan	parked	3.0 / 18 cm
+
+The "stored lap" is not legal on the official graph. It drives the one-lane connector at x≈15.3 northbound, and the graph allows southbound only. The "official order" in follow order is therefore the legal lap, which goes round the Avram Iancu block (62.3 m instead of 60.2 m). The stored lap is untouched and still selectable.
+
+Limits
+
+Tight bends: the roundabout entry and some left turns at block corners are about 0.30 m radius, and one left turn onto the main road in the natural route is about 0.25 m, against the car's 0.49 m minimum. The simulated car stayed within 19 cm of the line anyway, but I have not driven it on the real car.
+Camera reliance: the graph's hand-placed nodes are only accurate to about ±0.2 m, so the route is centred on the paint. Where the camera cannot see the lane lines, the car follows wheel odometry.
+Re-plan: needs the car to be on a graph road and heading along it.
+
+Start with EXPLORER.md in the zip. The simulator drive script is sim/plan_lap.py.
