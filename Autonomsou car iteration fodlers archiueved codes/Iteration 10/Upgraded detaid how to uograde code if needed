@@ -1,0 +1,5 @@
+Run claude code or claude and paster the whoe zip file+ the soul.md file +tell hi those:
+Yes, that's fine. Wall-following is off by default (righthand: enable: false in config.yaml). The planner and map driver don't use it, so none of the tested routes depended on it. Leaving it off is the right choice, because it is the one mode that never completed the lap.
+
+If you want a stripped-down build, you can delete pi/righthand.py and its dashboard card, but that isn't necessary. The tests pass with it present and switched off.
++GIve him all the trafficl ight etc details
